@@ -97,12 +97,12 @@ def _pull_nbbo(db: wrds.Connection, symbol: str, date_str: str) -> pd.DataFrame:
     sql = f"""
         SELECT time_m,
                best_bid,
-               best_ofr AS best_ask
+               best_ask
         FROM   {table}
         WHERE  TRIM(sym_root) = '{symbol}'
           AND  time_m BETWEEN '{MARKET_OPEN}'::time AND '{MARKET_CLOSE}'::time
           AND  best_bid  > 0
-          AND  best_ofr  > best_bid
+          AND  best_ask  > best_bid
         ORDER BY time_m
     """
     df = db.raw_sql(sql)
