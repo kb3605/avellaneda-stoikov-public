@@ -14,6 +14,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 import numpy as np
+import pandas as pd
+from pathlib import Path
 from config import (
     S0, SIGMA, T, DT, LAMBDA, K,
     SIGMA_LOW, SIGMA_HIGH, REGIME_SWITCH_PROB, RANDOM_SEED
@@ -115,3 +117,79 @@ class MarketSimulator:
         ask_filled = self.rng.random() < prob_ask
 
         return bool(bid_filled), bool(ask_filled)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DataLoader — reads WRDS TAQ parquet files produced by pull_taq_data.py
+# ─────────────────────────────────────────────────────────────────────────────
+
+class DataLoader:
+    """
+    Loads WRDS TAQ parquet files and provides liquidity statistics.
+
+    Parameters
+    ----------
+    data_dir : str or Path
+        Root directory containing per-symbol subdirectories.
+        Defaults to 'data/raw' relative to the working directory.
+    """
+
+    _TRADING_MINUTES = 6.5 * 60   # 390 minutes per regular session
+
+    def __init__(self, data_dir: str = 'data/raw'):
+        self.data_dir = Path(data_dir)
+
+    def load_nbbo(self, symbol: str, date_str: str) -> pd.DataFrame:
+        """
+        Return 1-second NBBO bars for symbol on date_str.
+
+        Columns: best_bid, best_ask, mid.
+        Index:   DatetimeIndex (UTC-naive, Eastern market time).
+        """
+        path = self.data_dir / symbol / f'nbbo_{date_str}.parquet'
+        if not path.exists():
+            raise FileNotFoundError(f'NBBO not found: {path}')
+        return pd.read_parquet(path)
+
+    def load_trades(self, symbol: str, date_str: str) -> pd.DataFrame:
+        """
+        Return tick-level trades for symbol on date_str.
+
+        Columns: price, size.
+        Index:   DatetimeIndex (UTC-naive, Eastern market time).
+        """
+        path = self.data_dir / symbol / f'trades_{date_str}.parquet'
+        if not path.exists():
+            raise FileNotFoundError(f'Trades not found: {path}')
+        return pd.read_parquet(path)
+
+    def available_dates(self, symbol: str) -> list:
+        """Return sorted list of date strings for which NBBO data exists."""
+        sym_dir = self.data_dir / symbol
+        if not sym_dir.exists():
+            return []
+        return sorted(
+            p.stem.replace('nbbo_', '')
+            for p in sym_dir.glob('nbbo_*.parquet')
+        )
+
+    def liquidity_stats(self, symbol: str, date_str: str) -> dict:
+        """
+        Return a dict of liquidity metrics useful for calibrating k and A.
+
+        Keys
+        ----
+        avg_spread_bps  : time-averaged quoted spread in basis points
+        trades_per_min  : average trades per minute over the session
+        avg_trade_size  : mean trade size in shares
+        """
+        nbbo   = self.load_nbbo(symbol, date_str)
+        trades = self.load_trades(symbol, date_str)
+
+        spread_bps = (nbbo['best_ask'] - nbbo['best_bid']) / nbbo['mid'] * 10_000
+
+        return {
+            'avg_spread_bps': round(float(spread_bps.mean()), 4),
+            'trades_per_min': round(len(trades) / self._TRADING_MINUTES, 2),
+            'avg_trade_size': round(float(trades['size'].mean()), 1),
+        }
