@@ -118,8 +118,58 @@ def plot_baseline_detail(df):
 
 
 if __name__ == '__main__':
+    # ── Step 1: Basic Scenarios ──────────────────────────────────────────────
+    print("\n" + "="*60)
+    print("STEP 1: RUNNING BASELINE SCENARIOS")
+    print("="*60)
     results, summaries = run_all_scenarios()
     print_comparison_table(summaries)
     plot_pnl_comparison(results)
     plot_baseline_detail(results['Baseline'])
-    print("\nDone. Check the results/ folder.")
+
+    # ── Step 2: Monte Carlo ──────────────────────────────────────────────────
+    print("\n" + "="*60)
+    print("STEP 2: RUNNING MONTE CARLO (100 runs per scenario)")
+    print("="*60)
+    from backtest.monte_carlo import (
+        run_all_scenarios_mc, print_mc_comparison,
+        plot_mc_pnl_distributions, plot_mc_pnl_curves, plot_mc_summary_bars
+    )
+    all_curves, all_summaries, all_stats = run_all_scenarios_mc()
+    print_mc_comparison(all_stats)
+    plot_mc_pnl_distributions(all_summaries)
+    plot_mc_pnl_curves(all_curves)
+    plot_mc_summary_bars(all_stats)
+
+    # ── Step 3: Sensitivity Analysis ─────────────────────────────────────────
+    print("\n" + "="*60)
+    print("STEP 3: RUNNING SENSITIVITY ANALYSIS (1200 runs)")
+    print("="*60)
+    from backtest.sensitivity import run_sensitivity, print_sensitivity_summary, plot_sensitivity
+    param_ranges = {
+        'gamma':            [0.01, 0.05, 0.1, 0.2, 0.5, 1.0],
+        'sigma':            [0.5, 1.0, 1.5, 2.0, 3.0, 4.0],
+        'latency':          [0, 1, 2, 3, 5, 10],
+        'transaction_cost': [0.0, 0.001, 0.002, 0.005, 0.01, 0.02],
+    }
+    results_dict = {}
+    for param, values in param_ranges.items():
+        print(f"  Testing {param}: {values}")
+        results_dict[param] = run_sensitivity(param, values, n_runs=50)
+    print_sensitivity_summary(results_dict)
+    plot_sensitivity(results_dict)
+
+    # ── Step 4: Train/Test Separation ────────────────────────────────────────
+    print("\n" + "="*60)
+    print("STEP 4: RUNNING TRAIN/TEST SEPARATION (100 runs)")
+    print("="*60)
+    from backtest.train_test import (
+        run_train_test_monte_carlo, print_train_test_results, plot_train_test_results
+    )
+    df_estimated, df_true, sigma_errors = run_train_test_monte_carlo()
+    print_train_test_results(df_estimated, df_true, sigma_errors)
+    plot_train_test_results(df_estimated, df_true, sigma_errors)
+
+    print("\n" + "="*60)
+    print("ALL DONE. Check the results/ folder for all charts and CSVs.")
+    print("="*60)
