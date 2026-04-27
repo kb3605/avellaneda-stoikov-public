@@ -11,4 +11,4 @@ python -m venv venv
 source venv/bin/activate
 pip install numpy pandas matplotlib plotly streamlit
 python main.py
-EQF
+
