@@ -295,12 +295,37 @@ def run_backtest(
     mid = nbbo_df['mid'].values
     N   = len(mid)
 
+    # ── 0. Data-quality guard ─────────────────────────────────────────────────
+    # Replace any non-finite or non-positive mid values with forward-fill so
+    # the inventory loop sees only clean prices.
+    mid = mid.copy().astype(float)
+    bad = ~np.isfinite(mid) | (mid <= 0)
+    if bad.any():
+        # forward-fill bad entries
+        for i in np.where(bad)[0]:
+            mid[i] = mid[i - 1] if i > 0 else np.nan
+        # back-fill any leading NaNs
+        first_good = np.where(~bad)[0]
+        if len(first_good):
+            mid[:first_good[0]] = mid[first_good[0]]
+
     # ── 1. Volatility ─────────────────────────────────────────────────────────
     if vol_regime == 'rolling':
         sigma_arr = _rolling_sigma(mid, window=1800)
     else:
         diffs = np.diff(mid)
-        sigma  = np.nanstd(diffs) or 1e-6    # guard against zero / NaN
+        # Winsorise: remove diffs more than 10 MADs from the median before
+        # computing sigma.  A single erroneous price tick can otherwise inflate
+        # sigma by 100×, making inv_adj enormous and fill prices go haywire.
+        med_diff = np.nanmedian(diffs)
+        mad      = np.nanmedian(np.abs(diffs - med_diff))
+        if mad > 0:
+            clean_mask = np.abs(diffs - med_diff) <= 10 * mad
+        else:
+            clean_mask = np.isfinite(diffs)
+        diffs_clean = diffs[clean_mask & np.isfinite(diffs)]
+        sigma  = float(np.std(diffs_clean)) if len(diffs_clean) > 10 else 1e-6
+        sigma  = sigma or 1e-6
         sigma_arr = np.full(N, sigma)
 
     if np.any(np.isnan(sigma_arr)):
@@ -335,8 +360,13 @@ def run_backtest(
         lag         = latency_seconds
         bid_quoted  = np.roll(bid_q0, lag)
         ask_quoted  = np.roll(ask_q0, lag)
-        bid_quoted[:lag] = bid_q0[lag]
-        ask_quoted[:lag] = ask_q0[lag]
+        # Find first finite entry at or after lag to avoid seeding with NaN
+        seed_idx = lag
+        while seed_idx < N and not np.isfinite(bid_q0[seed_idx]):
+            seed_idx += 1
+        seed_idx = min(seed_idx, N - 1)
+        bid_quoted[:lag] = bid_q0[seed_idx]
+        ask_quoted[:lag] = ask_q0[seed_idx]
     else:
         bid_quoted = bid_q0
         ask_quoted = ask_q0
@@ -363,38 +393,64 @@ def run_backtest(
     inventory[0]  = q
     pnl_series[0] = 0.0
 
+    # Capital-at-risk cap: force-liquidate at mid if position value doubles
+    capital_limit = q_max * avg_mid * 2.0
+
     for t in range(N):
-        # Inventory correction to reservation price: δ = q·γσ²·τ
-        inv_adj = q * gamma_sig2[t] * tau[t]
+        S = mid[t]
+
+        # Skip malformed bars (already cleaned above, but guard for safety)
+        if not (np.isfinite(S) and S > 0):
+            inventory[t + 1]  = q
+            pnl_series[t + 1] = pnl_series[t]
+            continue
+
+        # ── Inventory adjustment (two roles, kept separate) ───────────────────
+        # inv_adj_prob: drives probability skew — uses full magnitude so the
+        #   model correctly steers inventory toward zero.
+        # inv_adj_price: drives quote skew — CLAMPED to [-half_spread, half_spread]
+        #   so that our ask never drops below mid and bid never rises above mid.
+        #   Without this clamp, a bad sigma estimate makes fill prices negative.
+        inv_adj_prob  = q * gamma_sig2[t] * tau[t]
+        inv_adj_price = float(np.clip(inv_adj_prob, -half_spread, half_spread))
 
         # Inventory-adjusted fill probabilities
-        # p_bid = p_base · exp(-k·inv_adj),  p_ask = p_base · exp(+k·inv_adj)
-        # Clamp exponent to [-50, 50] to avoid overflow
-        exp_arg = np.clip(k * inv_adj, -50.0, 50.0)
+        exp_arg = np.clip(k * inv_adj_prob, -50.0, 50.0)
         p_bid_t = min(p_base * np.exp(-exp_arg), 1.0)
         p_ask_t = min(p_base * np.exp(+exp_arg), 1.0)
 
-        # Inventory-adjusted quoted prices (reservation price shift applied)
-        bid_t = bid_quoted[t] - inv_adj
-        ask_t = ask_quoted[t] - inv_adj
+        # Inventory-adjusted quoted prices
+        # After clamping, ask_t ∈ [mid, mid+2·hs] and bid_t ∈ [mid-2·hs, mid]
+        bid_t = bid_quoted[t] - inv_adj_price
+        ask_t = ask_quoted[t] - inv_adj_price
+
+        # Strict one-sided inventory cap: never deepen the breaching side
+        can_bid = (q < q_max)
+        can_ask = (q > -q_max)
 
         # Fill events (commission is a one-way cost: buy costs more, sell yields less)
-        if rand_bid[t] < p_bid_t and q < q_max:
+        if rand_bid[t] < p_bid_t and can_bid:
             cost      = bid_t + commission   # what we pay
             cash     -= cost
             bid_cost += cost
             q         += 1
             bid_fills += 1
 
-        if rand_ask[t] < p_ask_t and q > -q_max:
+        if rand_ask[t] < p_ask_t and can_ask:
             proceeds  = ask_t - commission   # what we receive
             cash     += proceeds
             ask_rev  += proceeds
             q         -= 1
             ask_fills += 1
 
+        # Position-value safety cap: force-liquidate at mid if breached.
+        # Should never trigger with correct data; guards against model blow-ups.
+        if abs(q * S) > capital_limit:
+            cash += q * S   # settle at current mid
+            q     = 0
+
         inventory[t + 1]  = q
-        pnl_series[t + 1] = cash + q * mid[t]
+        pnl_series[t + 1] = cash + q * S
 
     # ── 9. Summary metrics ────────────────────────────────────────────────────
     final_pnl = float(cash + q * mid[-1])
