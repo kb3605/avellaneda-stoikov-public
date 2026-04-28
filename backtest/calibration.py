@@ -158,13 +158,13 @@ def calibrate(data_dir: str = 'data/raw') -> dict:
         avg_nbbo_bps = float(np.mean(spread_bps_list))
         mid_price    = float(np.median(mid_prices))
         median_dollar_spread = avg_nbbo_bps / 10_000 * mid_price
-        max_hw = 2.0 * median_dollar_spread / 2.0   # cap at 2× the NBBO half-spread
-        if optimal_half_width > max_hw > 0:
-            log.info(
-                f'  {symbol}: capping opt_hw from {optimal_half_width:.4f} '
-                f'to {max_hw:.4f} (3× NBBO half-spread)'
-            )
-            optimal_half_width = max_hw
+        # max_hw = 3.0 * median_dollar_spread / 2.0   # cap at 2× the NBBO half-spread
+        # if optimal_half_width > max_hw > 0:
+        #     log.info(
+        #         f'  {symbol}: capping opt_hw from {optimal_half_width:.4f} '
+        #         f'to {max_hw:.4f} (3× NBBO half-spread)'
+        #     )
+        #     optimal_half_width = max_hw
 
         out[symbol] = {
             'k':                       round(k, 4),

@@ -240,9 +240,11 @@ def plot_daily_pnl_boxplot(results: pd.DataFrame) -> None:
     # Annotate median
     for i, (sym, d) in enumerate(zip(syms, data), start=1):
         median = np.median(d)
-        ax.text(i, median, f'${median:.1f}',
-                ha='left', va='center', fontsize=8,
-                xytext=(6, 0), textcoords='offset points', color='black')
+        ax.annotate(f'${median:.1f}',
+                    xy=(i, median),
+                    xytext=(6, 0),
+                    textcoords='offset points',
+                    ha='left', va='center', fontsize=8, color='black')
 
     plt.tight_layout()
     out = OUT_DIR / 'daily_pnl_boxplot.png'
