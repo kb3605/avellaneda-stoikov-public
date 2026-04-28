@@ -15,11 +15,16 @@ import plotly.graph_objects as go
 import streamlit as st
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
-RESULTS_PATH = Path('results/all_results.parquet')
-CALIB_PATH   = Path('results/calibration.json')
-IMG_CALIB    = Path('results/calibration_comparison.png')
-IMG_LATENCY  = Path('results/latency_degradation.png')
-IMG_BOXPLOT  = Path('results/daily_pnl_boxplot.png')
+RESULTS_PATH      = Path('results/all_results.parquet')
+CALIB_PATH        = Path('results/calibration.json')
+IMG_CALIB         = Path('results/calibration_comparison.png')
+IMG_LATENCY       = Path('results/latency_degradation.png')
+IMG_BOXPLOT       = Path('results/daily_pnl_boxplot.png')
+SENS_PARQUET      = Path('results/sensitivity_results.parquet')
+IMG_SENSITIVITY   = Path('results/sensitivity_analysis.png')
+IMG_MC_UNCERTAINTY = Path('results/mc_parameter_uncertainty.png')
+IMG_MC_BOOTSTRAP  = Path('results/mc_bootstrap_sharpe.png')
+MC_BOOTSTRAP_PQ   = Path('results/mc_bootstrap_results.parquet')
 
 SYMBOLS   = ['AAPL', 'MSFT', 'AMD', 'PLUG']
 EXP_ORDER = [
@@ -40,6 +45,16 @@ def load_results() -> pd.DataFrame:
 @st.cache_data
 def load_calib() -> dict:
     return json.loads(CALIB_PATH.read_text())
+
+
+@st.cache_data
+def load_sensitivity() -> pd.DataFrame:
+    return pd.read_parquet(SENS_PARQUET)
+
+
+@st.cache_data
+def load_bootstrap() -> pd.DataFrame:
+    return pd.read_parquet(MC_BOOTSTRAP_PQ)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -77,7 +92,11 @@ with st.sidebar:
     st.caption('Avellaneda-Stoikov backtest results')
     st.divider()
 
-    page = st.radio('Page', ['Overview', 'Calibration', 'Symbol Deep Dive'])
+    page = st.radio(
+        'Page',
+        ['Overview', 'Calibration', 'Symbol Deep Dive',
+         'Sensitivity Analysis', 'Monte Carlo'],
+    )
     st.divider()
 
     symbol     = st.selectbox('Symbol',     SYMBOLS)
@@ -312,3 +331,165 @@ elif page == 'Symbol Deep Dive':
         fig_inv.update_yaxes(showgrid=True, gridcolor='#eeeeee')
         fig_inv.update_xaxes(tickangle=-30)
         st.plotly_chart(fig_inv, use_container_width=True)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# PAGE 4 — Sensitivity Analysis
+# ════════════════════════════════════════════════════════════════════════════
+elif page == 'Sensitivity Analysis':
+    st.title('One-at-a-Time Sensitivity Analysis')
+    st.caption('AAPL — each parameter varied independently, others held at baseline')
+
+    if not SENS_PARQUET.exists() or not IMG_SENSITIVITY.exists():
+        st.warning(
+            'Sensitivity results not found.\n\n'
+            'Run: `python backtest/run_all.py --sensitivity`'
+        )
+        st.stop()
+
+    if IMG_SENSITIVITY.exists():
+        st.image(str(IMG_SENSITIVITY), use_container_width=True)
+
+    st.divider()
+    st.subheader('Best Value per Parameter (by Sharpe)')
+
+    sens_df = load_sensitivity()
+
+    # For each parameter, show the full sweep and highlight the optimum
+    _PARAM_LABELS = {
+        'gamma':             'Risk-Aversion γ',
+        'spread_multiplier': 'Spread Multiplier',
+        'q_max':             'Inventory Limit q_max',
+        'latency_seconds':   'Latency (seconds)',
+    }
+    _BASELINE = dict(gamma=5.0, spread_multiplier=13, q_max=10, latency_seconds=0)
+
+    param_tabs = st.tabs([_PARAM_LABELS.get(p, p) for p in sens_df['parameter'].unique()])
+    for tab, param in zip(param_tabs, sens_df['parameter'].unique()):
+        with tab:
+            sub = sens_df[sens_df['parameter'] == param].sort_values('value').copy()
+            best_idx  = sub['sharpe'].idxmax()
+            best_val  = sub.loc[best_idx, 'value']
+            base_val  = _BASELINE.get(param)
+
+            col_a, col_b = st.columns([2, 1])
+            with col_a:
+                fig_s = go.Figure()
+                fig_s.add_trace(go.Scatter(
+                    x=sub['value'], y=sub['sharpe'],
+                    mode='lines+markers', name='Sharpe',
+                    line=dict(color='#1565C0', width=2),
+                    marker=dict(size=7),
+                ))
+                fig_s.add_trace(go.Scatter(
+                    x=sub['value'], y=sub['mean_pnl'],
+                    mode='lines+markers', name='Mean PnL ($)',
+                    line=dict(color='#2E7D32', width=2, dash='dash'),
+                    marker=dict(size=7, symbol='square'),
+                    yaxis='y2',
+                ))
+                if base_val is not None:
+                    fig_s.add_vline(x=base_val, line_dash='dash',
+                                    line_color='#E53935', opacity=0.7,
+                                    annotation_text=f'Baseline={base_val}',
+                                    annotation_position='top right')
+                fig_s.update_layout(
+                    xaxis_title=_PARAM_LABELS.get(param, param),
+                    yaxis=dict(title='Cross-date Sharpe', color='#1565C0'),
+                    yaxis2=dict(title='Mean Daily PnL ($)', color='#2E7D32',
+                                overlaying='y', side='right'),
+                    height=320, margin=dict(l=0, r=60, t=20, b=0),
+                    legend=dict(x=0.01, y=0.99),
+                    plot_bgcolor='white',
+                )
+                fig_s.update_xaxes(showgrid=True, gridcolor='#eee')
+                fig_s.update_yaxes(showgrid=True, gridcolor='#eee')
+                st.plotly_chart(fig_s, use_container_width=True)
+
+            with col_b:
+                st.metric('Best value', f'{best_val}', help='Value with highest Sharpe')
+                st.metric('Best Sharpe', f"{sub.loc[best_idx, 'sharpe']:.3f}")
+                st.metric('Best Mean PnL', f"${sub.loc[best_idx, 'mean_pnl']:,.2f}")
+                if base_val is not None:
+                    base_row = sub[sub['value'] == base_val]
+                    if not base_row.empty:
+                        st.metric('Baseline Sharpe',
+                                  f"{base_row.iloc[0]['sharpe']:.3f}")
+
+            st.dataframe(
+                sub[['value', 'sharpe', 'mean_pnl', 'mean_fills', 'mean_inv_var']]
+                .rename(columns={
+                    'value': _PARAM_LABELS.get(param, param),
+                    'sharpe': 'Sharpe', 'mean_pnl': 'Mean PnL ($)',
+                    'mean_fills': 'Avg Fills', 'mean_inv_var': 'Avg Inv Var',
+                })
+                .style.format({
+                    'Sharpe': '{:.3f}', 'Mean PnL ($)': '${:,.2f}',
+                    'Avg Fills': '{:.0f}', 'Avg Inv Var': '{:.4f}',
+                })
+                .highlight_max(subset=['Sharpe'], color='#c8e6c9'),
+                use_container_width=True, hide_index=True,
+            )
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# PAGE 5 — Monte Carlo
+# ════════════════════════════════════════════════════════════════════════════
+elif page == 'Monte Carlo':
+    st.title('Monte Carlo Analysis')
+
+    missing_mc = [
+        p for p in [IMG_MC_UNCERTAINTY, IMG_MC_BOOTSTRAP, MC_BOOTSTRAP_PQ]
+        if not p.exists()
+    ]
+    if missing_mc:
+        st.warning(
+            'Monte Carlo results not found.\n\n'
+            'Run: `python backtest/run_all.py --monte-carlo`'
+        )
+        st.stop()
+
+    # ── Analysis 1 ───────────────────────────────────────────────────────────
+    st.subheader('Analysis 1 — Parameter Uncertainty  (100 simulations, AAPL)')
+    st.caption(
+        'γ ~ Uniform(0.5, 8),  spread_mult ~ Uniform(9, 18),  '
+        'q_max ~ Uniform(7, 15).  Each draw run across all 10 AAPL dates.'
+    )
+    if IMG_MC_UNCERTAINTY.exists():
+        st.image(str(IMG_MC_UNCERTAINTY), use_container_width=True)
+
+    st.divider()
+
+    # ── Analysis 2 ───────────────────────────────────────────────────────────
+    st.subheader('Analysis 2 — Bootstrap Sharpe Confidence Intervals  (1000 resamples)')
+    st.caption(
+        'For each symbol\'s baseline experiment, resample the 10 daily PnL values '
+        '1000 times with replacement.  Green = p5 > 0 (statistically positive Sharpe).'
+    )
+    if IMG_MC_BOOTSTRAP.exists():
+        st.image(str(IMG_MC_BOOTSTRAP), use_container_width=True)
+
+    st.divider()
+    st.subheader('Bootstrap Summary Table')
+
+    boot_df = load_bootstrap()
+    boot_display = boot_df[['symbol', 'mean_sharpe', 'p5', 'p95', 'significant']].copy()
+    boot_display['90% CI'] = boot_display.apply(
+        lambda r: f"[{r['p5']:.3f}, {r['p95']:.3f}]", axis=1
+    )
+    boot_display['Significant?'] = boot_display['significant'].map(
+        {True: 'YES  (p5 > 0)', False: 'no'}
+    )
+    st.dataframe(
+        boot_display[['symbol', 'mean_sharpe', '90% CI', 'Significant?']]
+        .rename(columns={'symbol': 'Symbol', 'mean_sharpe': 'Mean Sharpe'})
+        .style.format({'Mean Sharpe': '{:.3f}'})
+        .apply(
+            lambda col: [
+                'background-color: #c8e6c9' if v == 'YES  (p5 > 0)' else ''
+                for v in col
+            ] if col.name == 'Significant?' else ['' for _ in col],
+            axis=0,
+        ),
+        use_container_width=True, hide_index=True,
+    )

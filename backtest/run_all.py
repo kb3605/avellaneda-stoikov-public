@@ -1,13 +1,16 @@
 """
-Run all 300 backtests (5 symbols × 10 dates × 6 experiments) in parallel
-and save results to results/all_results.parquet.
+Run all backtests (4 symbols × 10 dates × 6 experiments) in parallel
+and optionally run sensitivity / Monte Carlo analyses.
 
 Usage
 -----
     python backtest/run_all.py               # full run, uses cache if available
     python backtest/run_all.py --force       # recompute everything
     python backtest/run_all.py --sample      # 2 symbols × 3 dates (fast dev test)
-    python backtest/run_all.py --force --sample
+    python backtest/run_all.py --sensitivity # run OAT sensitivity analysis on AAPL
+    python backtest/run_all.py --monte-carlo # run MC parameter uncertainty + bootstrap
+    python backtest/run_all.py --all         # backtests + sensitivity + monte-carlo
+    python backtest/run_all.py --force --all
 """
 
 import argparse
@@ -127,12 +130,33 @@ def run(force: bool = False, sample: bool = False) -> pd.DataFrame:
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Run all AS backtest experiments')
-    parser.add_argument('--force',  action='store_true',
+    parser = argparse.ArgumentParser(description='Run AS backtest experiments')
+    parser.add_argument('--force',       action='store_true',
                         help='Recompute calibration and backtests even if cached')
-    parser.add_argument('--sample', action='store_true',
+    parser.add_argument('--sample',      action='store_true',
                         help='Run 2 symbols × 3 dates only (fast dev test)')
+    parser.add_argument('--sensitivity', action='store_true',
+                        help='Run OAT sensitivity analysis on AAPL after backtests')
+    parser.add_argument('--monte-carlo', action='store_true', dest='monte_carlo',
+                        help='Run MC parameter uncertainty + bootstrap Sharpe CIs')
+    parser.add_argument('--all',         action='store_true',
+                        help='Run backtests + sensitivity + monte-carlo')
     args = parser.parse_args()
 
+    run_sensitivity  = args.sensitivity  or args.all
+    run_monte_carlo  = args.monte_carlo  or args.all
+
     df = run(force=args.force, sample=args.sample)
-    print(f'\nDone. {len(df)} rows saved to {RESULTS_PATH}')
+    print(f'\nBacktests done. {len(df)} rows saved to {RESULTS_PATH}')
+
+    if run_sensitivity:
+        import backtest.sensitivity as sens
+        print('\nRunning sensitivity analysis …')
+        sens.run(force=args.force)
+        print('Sensitivity analysis done.')
+
+    if run_monte_carlo:
+        import backtest.monte_carlo as mc
+        print('\nRunning Monte Carlo analysis …')
+        mc.run(force=args.force)
+        print('Monte Carlo done.')

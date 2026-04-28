@@ -1,323 +1,312 @@
-# backtest/monte_carlo.py
-# ─────────────────────────────────────────────────────────────────────────────
-# Monte Carlo analysis for the Avellaneda-Stoikov model.
-#
-# Why Monte Carlo?
-# A single backtest run is heavily influenced by one random price path.
-# One lucky run can make a bad strategy look great.
-# One unlucky run can make a good strategy look terrible.
-#
-# Monte Carlo runs N independent simulations, each with a different random
-# seed, and shows the DISTRIBUTION of outcomes. This gives us:
-#   - Median PnL across all runs (more reliable than a single run)
-#   - Confidence intervals (how consistent is the strategy?)
-#   - Probability of loss (what % of runs end negative?)
-#   - Worst case drawdown (what's the tail risk?)
-#
-# This is what separates research-grade analysis from a single backtest.
-# ─────────────────────────────────────────────────────────────────────────────
+"""
+Monte Carlo analysis for the Avellaneda-Stoikov model.
 
-import numpy as np
-import pandas as pd
+ANALYSIS 1 — Parameter uncertainty (100 simulations)
+  Sample gamma ~ Uniform(0.5, 8.0), spread_multiplier ~ Uniform(9, 18),
+  q_max ~ Uniform(7, 15) [round to int].
+  Run each draw on all 10 AAPL dates; record mean_pnl, cross-date Sharpe, etc.
+  Plots: gamma vs Sharpe scatter coloured by spread_multiplier; PnL histogram.
+
+ANALYSIS 2 — Bootstrap Sharpe confidence intervals (1000 bootstraps)
+  For each symbol's baseline experiment, resample the 10 daily PnL values
+  1000 times with replacement and compute Sharpe each time.
+  Plots: horizontal bar chart with 90% CI error bars.
+  Prints: summary table.
+
+Outputs
+-------
+  results/mc_parameter_uncertainty.png
+  results/mc_bootstrap_sharpe.png
+  results/mc_bootstrap_results.parquet
+
+Usage
+-----
+    python backtest/monte_carlo.py
+    python backtest/monte_carlo.py --force
+"""
+
+import json
+import logging
+import sys
+from pathlib import Path
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import os
+import numpy as np
+import pandas as pd
 
-from backtest.backtest_engine import BacktestEngine, compute_metrics
-from extensions.extensions import (
-    build_baseline,
-    build_with_transaction_costs,
-    build_with_latency,
-    build_with_regime_switching,
-    build_full_frictions,
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from backtest.backtest_engine import run_backtest
+from data.market_simulator import DataLoader
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s  %(levelname)-8s  %(message)s',
+    datefmt='%H:%M:%S',
 )
-from config import N_SIMULATIONS, RANDOM_SEED, RESULTS_DIR
+log = logging.getLogger(__name__)
+
+SYMBOL   = 'AAPL'
+SYMBOLS  = ['AAPL', 'MSFT', 'AMD', 'PLUG']
+DATES    = [
+    '20230201', '20230202', '20230322', '20230323', '20230301',
+    '20230302', '20230510', '20230511', '20230613', '20230614',
+]
+DATA_DIR        = 'data/raw'
+CALIB_PATH      = Path('results/calibration.json')
+RESULTS_PATH    = Path('results/all_results.parquet')
+OUT_DIR         = Path('results')
+OUT_UNCERTAINTY = OUT_DIR / 'mc_parameter_uncertainty.png'
+OUT_BOOTSTRAP   = OUT_DIR / 'mc_bootstrap_sharpe.png'
+OUT_BOOTSTRAP_PQ = OUT_DIR / 'mc_bootstrap_results.parquet'
+
+N_UNCERTAINTY = 100
+N_BOOTSTRAP   = 1000
+RNG_SEED      = 42
 
 
-def run_monte_carlo(builder_fn, n_runs=N_SIMULATIONS, base_seed=RANDOM_SEED):
-    """
-    Run N independent simulations for a given scenario.
-
-    Each run uses a different random seed so price paths and order
-    arrivals are independent. This gives a proper distribution of outcomes.
-
-    Parameters
-    ----------
-    builder_fn : callable
-        One of the builder functions from extensions.py
-    n_runs : int
-        Number of independent simulations to run
-    base_seed : int
-        Base random seed. Run i uses seed base_seed + i.
-
-    Returns
-    -------
-    all_pnl_curves : list of np.ndarray
-        PnL time series from every run
-    summary : pd.DataFrame
-        One row per run with all performance metrics
-    """
-    all_pnl_curves = []
-    summary_rows = []
-
-    for i in range(n_runs):
-        # Fresh components with different seed each run
-        market, strategy, executor = builder_fn(seed=base_seed + i)
-        engine = BacktestEngine(market, strategy, executor)
-        df = engine.run()
-
-        all_pnl_curves.append(df['pnl'].values)
-        metrics = compute_metrics(df)
-        metrics['run'] = i
-        metrics['seed'] = base_seed + i
-        summary_rows.append(metrics)
-
-    summary = pd.DataFrame(summary_rows)
-    return all_pnl_curves, summary
+def _sharpe(arr) -> float:
+    arr = np.asarray(arr, dtype=float)
+    mu  = arr.mean()
+    sd  = arr.std(ddof=1)
+    return float(mu / sd * np.sqrt(252)) if sd > 1e-12 else 0.0
 
 
-def compute_mc_statistics(summary):
-    """
-    Compute aggregate statistics across all Monte Carlo runs.
+# ── Analysis 1: Parameter uncertainty ────────────────────────────────────────
 
-    Parameters
-    ----------
-    summary : pd.DataFrame
-        Output from run_monte_carlo
+def _run_parameter_uncertainty(calib: dict, loader: DataLoader) -> pd.DataFrame:
+    # Clear optimal_half_width so spread_multiplier is actually applied.
+    sp_base = dict(calib[SYMBOL])
+    sp_base['optimal_half_width'] = 0.0
 
-    Returns
-    -------
-    stats : dict
-        Summary statistics across all runs
-    """
-    pnl = summary['final_pnl']
-    sharpe = summary['sharpe_ratio']
-    drawdown = summary['max_drawdown']
+    nbbo_by_date = {}
+    for date in DATES:
+        try:
+            nbbo_by_date[date] = loader.load_nbbo(SYMBOL, date)
+        except FileNotFoundError:
+            log.warning(f'Missing AAPL {date} — skipped')
 
-    stats = {
-        # PnL statistics
-        'pnl_mean':         round(pnl.mean(), 4),
-        'pnl_median':       round(pnl.median(), 4),
-        'pnl_std':          round(pnl.std(), 4),
-        'pnl_5th':          round(pnl.quantile(0.05), 4),
-        'pnl_95th':         round(pnl.quantile(0.95), 4),
-        'pnl_min':          round(pnl.min(), 4),
-        'pnl_max':          round(pnl.max(), 4),
-        'prob_of_loss':     round((pnl < 0).mean(), 4),
+    rng  = np.random.default_rng(RNG_SEED)
+    rows = []
 
-        # Sharpe statistics
-        'sharpe_mean':      round(sharpe.mean(), 4),
-        'sharpe_median':    round(sharpe.median(), 4),
-        'sharpe_std':       round(sharpe.std(), 4),
+    for i in range(N_UNCERTAINTY):
+        gamma   = float(rng.uniform(0.5, 8.0))
+        spmult  = int(round(float(rng.uniform(9, 18))))
+        qmax    = int(round(float(rng.uniform(7, 15))))
 
-        # Drawdown statistics
-        'worst_drawdown':   round(drawdown.min(), 4),
-        'avg_drawdown':     round(drawdown.mean(), 4),
+        pnl_list   = []
+        dd_list    = []
+        fills_list = []
 
-        # Fill rate
-        'avg_fill_rate':    round(summary['fill_rate'].mean(), 4),
+        for date, nbbo in nbbo_by_date.items():
+            r = run_backtest(
+                nbbo, sp_base,
+                gamma=gamma, spread_multiplier=spmult, q_max=qmax,
+                commission_bps=0.0, latency_seconds=0, vol_regime='static',
+            )
+            pnl_list.append(r['pnl'])
+            dd_list.append(r['max_drawdown'])
+            fills_list.append(r['fills'])
 
-        # Inventory
-        'avg_inv_variance': round(summary['inventory_variance'].mean(), 4),
-    }
-    return stats
+        rows.append({
+            'sim':           i,
+            'gamma':         gamma,
+            'spread_mult':   spmult,
+            'q_max':         qmax,
+            'mean_pnl':      float(np.mean(pnl_list)),
+            'sharpe':        _sharpe(pnl_list),
+            'mean_drawdown': float(np.mean(dd_list)),
+            'mean_fills':    float(np.mean(fills_list)),
+            'all_pnl':       pnl_list,
+        })
 
+        if (i + 1) % 25 == 0:
+            log.info(f'  MC1: {i + 1}/{N_UNCERTAINTY} done')
 
-def run_all_scenarios_mc(n_runs=N_SIMULATIONS):
-    """
-    Run Monte Carlo for all 5 scenarios and return comparison.
-
-    Returns
-    -------
-    all_curves : dict
-        Scenario name -> list of PnL curves
-    all_summaries : dict
-        Scenario name -> per-run DataFrame
-    all_stats : dict
-        Scenario name -> aggregate statistics dict
-    """
-    scenarios = {
-        'Baseline':          build_baseline,
-        'Transaction Costs': build_with_transaction_costs,
-        'Latency':           build_with_latency,
-        'Regime Switching':  build_with_regime_switching,
-        'Full Frictions':    build_full_frictions,
-    }
-
-    all_curves    = {}
-    all_summaries = {}
-    all_stats     = {}
-
-    for name, builder in scenarios.items():
-        print(f"  Running Monte Carlo: {name} ({n_runs} simulations)...")
-        curves, summary = run_monte_carlo(builder, n_runs=n_runs)
-        stats = compute_mc_statistics(summary)
-
-        all_curves[name]    = curves
-        all_summaries[name] = summary
-        all_stats[name]     = stats
-
-        print(f"    Median PnL: {stats['pnl_median']:.4f} | "
-              f"Sharpe: {stats['sharpe_median']:.4f} | "
-              f"P(loss): {stats['prob_of_loss']:.1%}")
-
-    return all_curves, all_summaries, all_stats
+    return pd.DataFrame(rows)
 
 
-def print_mc_comparison(all_stats):
-    """Print a clean comparison table of Monte Carlo results."""
-    print("\n" + "="*75)
-    print("MONTE CARLO RESULTS — SCENARIO COMPARISON")
-    print(f"{'Scenario':<22} {'Median PnL':>11} {'Mean PnL':>10} "
-          f"{'Sharpe':>8} {'P(Loss)':>9} {'Worst DD':>10}")
-    print("-"*75)
-    for name, stats in all_stats.items():
-        print(f"{name:<22} {stats['pnl_median']:>11.4f} {stats['pnl_mean']:>10.4f} "
-              f"{stats['sharpe_median']:>8.4f} {stats['prob_of_loss']:>8.1%} "
-              f"{stats['worst_drawdown']:>10.4f}")
-    print("="*75)
-
-
-def plot_mc_pnl_distributions(all_summaries, save_path=None):
-    """
-    Plot PnL distribution (histogram) for each scenario side by side.
-    Shows clearly how frictions shift and widen the distribution.
-    """
-    fig, axes = plt.subplots(1, 5, figsize=(18, 5), sharey=False)
-    colors = ['#2196F3', '#FF9800', '#F44336', '#4CAF50', '#9C27B0']
-
-    for ax, (name, summary), color in zip(axes, all_summaries.items(), colors):
-        pnl = summary['final_pnl']
-        ax.hist(pnl, bins=25, color=color, alpha=0.75, edgecolor='white')
-        ax.axvline(pnl.median(), color='black', linestyle='--',
-                   linewidth=1.5, label=f'Median: {pnl.median():.2f}')
-        ax.axvline(0, color='red', linestyle='-', linewidth=0.8, alpha=0.5)
-        ax.set_title(name, fontsize=10, fontweight='bold')
-        ax.set_xlabel('Final PnL')
-        ax.set_ylabel('Frequency')
-        ax.legend(fontsize=8)
-        ax.grid(True, alpha=0.3)
-
-    plt.suptitle('PnL Distribution Across 100 Monte Carlo Simulations',
-                 fontsize=13, fontweight='bold', y=1.02)
-    plt.tight_layout()
-
-    path = save_path or f"{RESULTS_DIR}mc_pnl_distributions.png"
-    plt.savefig(path, dpi=150, bbox_inches='tight')
-    plt.close()
-    print(f"  Saved: {path}")
-
-
-def plot_mc_pnl_curves(all_curves, save_path=None):
-    """
-    Plot all PnL time series for each scenario — the 'fan chart'.
-    Shows median path with confidence band (5th-95th percentile).
-    """
-    fig, axes = plt.subplots(1, 5, figsize=(18, 4), sharey=False)
-    colors = ['#2196F3', '#FF9800', '#F44336', '#4CAF50', '#9C27B0']
-    n_steps = len(list(all_curves.values())[0][0])
-    time = np.linspace(0, 1, n_steps)
-
-    for ax, (name, curves), color in zip(axes, all_curves.items(), colors):
-        curves_arr = np.array(curves)  # shape: (n_runs, n_steps)
-
-        median = np.median(curves_arr, axis=0)
-        p5     = np.percentile(curves_arr, 5, axis=0)
-        p95    = np.percentile(curves_arr, 95, axis=0)
-
-        # Plot individual runs (faint)
-        for curve in curves_arr[:20]:  # Show first 20 only
-            ax.plot(time, curve, color=color, alpha=0.08, linewidth=0.5)
-
-        # Plot confidence band
-        ax.fill_between(time, p5, p95, color=color, alpha=0.25,
-                        label='5th-95th %ile')
-
-        # Plot median
-        ax.plot(time, median, color=color, linewidth=2,
-                label=f'Median')
-
-        ax.axhline(0, color='black', linewidth=0.5, linestyle='--')
-        ax.set_title(name, fontsize=10, fontweight='bold')
-        ax.set_xlabel('Time')
-        ax.set_ylabel('PnL')
-        ax.legend(fontsize=8)
-        ax.grid(True, alpha=0.3)
-
-    plt.suptitle('PnL Paths — Median with 90% Confidence Band',
-                 fontsize=13, fontweight='bold', y=1.02)
-    plt.tight_layout()
-
-    path = save_path or f"{RESULTS_DIR}mc_pnl_curves.png"
-    plt.savefig(path, dpi=150, bbox_inches='tight')
-    plt.close()
-    print(f"  Saved: {path}")
-
-
-def plot_mc_summary_bars(all_stats, save_path=None):
-    """
-    Bar chart comparing median PnL and Sharpe across all scenarios.
-    Clean visual for the presentation.
-    """
-    names   = list(all_stats.keys())
-    medians = [all_stats[n]['pnl_median'] for n in names]
-    sharpes = [all_stats[n]['sharpe_median'] for n in names]
-    colors  = ['#2196F3', '#FF9800', '#F44336', '#4CAF50', '#9C27B0']
-
+def _plot_parameter_uncertainty(df: pd.DataFrame) -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+    fig.suptitle(
+        f'Monte Carlo: Parameter Uncertainty — AAPL  ({N_UNCERTAINTY} simulations)',
+        fontsize=12, fontweight='bold',
+    )
 
-    # Median PnL
-    bars = ax1.bar(names, medians, color=colors, edgecolor='white', linewidth=0.5)
-    ax1.axhline(0, color='black', linewidth=0.8)
-    ax1.set_title('Median PnL by Scenario', fontweight='bold')
-    ax1.set_ylabel('Median Final PnL')
-    ax1.tick_params(axis='x', rotation=15)
-    ax1.grid(True, alpha=0.3, axis='y')
-    for bar, val in zip(bars, medians):
-        ax1.text(bar.get_x() + bar.get_width()/2,
-                 bar.get_height() + 0.5,
-                 f'{val:.1f}', ha='center', va='bottom', fontsize=9)
+    # Scatter: gamma vs cross-date Sharpe, coloured by spread_multiplier
+    sc = ax1.scatter(
+        df['gamma'], df['sharpe'],
+        c=df['spread_mult'], cmap='plasma',
+        s=60, alpha=0.75, edgecolors='white', linewidths=0.4,
+    )
+    plt.colorbar(sc, ax=ax1, label='Spread Multiplier', fraction=0.04)
+    ax1.axhline(0, color='black', linewidth=0.8, linestyle='--', alpha=0.4)
+    ax1.set_xlabel('Risk Aversion  γ', fontsize=10)
+    ax1.set_ylabel('Cross-date Sharpe', fontsize=10)
+    ax1.set_title('γ vs Sharpe  (coloured by spread_multiplier)', fontsize=10, fontweight='bold')
+    ax1.grid(alpha=0.3)
+    ax1.spines[['top', 'right']].set_visible(False)
 
-    # Median Sharpe
-    bars2 = ax2.bar(names, sharpes, color=colors, edgecolor='white', linewidth=0.5)
-    ax2.axhline(0, color='black', linewidth=0.8)
-    ax2.set_title('Median Sharpe Ratio by Scenario', fontweight='bold')
-    ax2.set_ylabel('Median Sharpe Ratio')
-    ax2.tick_params(axis='x', rotation=15)
-    ax2.grid(True, alpha=0.3, axis='y')
-    for bar, val in zip(bars2, sharpes):
-        ax2.text(bar.get_x() + bar.get_width()/2,
-                 bar.get_height() + 0.05,
-                 f'{val:.2f}', ha='center', va='bottom', fontsize=9)
+    # Histogram of every individual daily PnL across all simulations
+    all_pnls = [p for row_pnls in df['all_pnl'] for p in row_pnls]
+    n_obs    = len(all_pnls)
+    mean_val = float(np.mean(all_pnls))
 
-    plt.suptitle('Monte Carlo Summary — 100 Simulations', fontsize=13,
-                 fontweight='bold')
+    ax2.hist(all_pnls, bins=40, color='#1565C0', edgecolor='white',
+             linewidth=0.5, alpha=0.8)
+    ax2.axvline(0, color='black', linewidth=1.0, linestyle='--', alpha=0.5)
+    ax2.axvline(mean_val, color='#E53935', linewidth=1.5,
+                label=f'Mean = ${mean_val:,.2f}')
+    ax2.set_xlabel('Daily PnL ($)', fontsize=10)
+    ax2.set_ylabel('Count', fontsize=10)
+    ax2.set_title(
+        f'Distribution of Daily PnL Outcomes\n'
+        f'({n_obs:,} obs = {N_UNCERTAINTY} sims × {n_obs // N_UNCERTAINTY} dates)',
+        fontsize=10, fontweight='bold',
+    )
+    ax2.legend(fontsize=9)
+    ax2.grid(alpha=0.3)
+    ax2.spines[['top', 'right']].set_visible(False)
+
     plt.tight_layout()
-
-    path = save_path or f"{RESULTS_DIR}mc_summary_bars.png"
-    plt.savefig(path, dpi=150, bbox_inches='tight')
+    plt.savefig(OUT_UNCERTAINTY, dpi=150, bbox_inches='tight')
     plt.close()
-    print(f"  Saved: {path}")
+    log.info(f'Saved: {OUT_UNCERTAINTY}')
+
+
+# ── Analysis 2: Bootstrap Sharpe CIs ─────────────────────────────────────────
+
+def _run_bootstrap_sharpe(results: pd.DataFrame) -> pd.DataFrame:
+    rng  = np.random.default_rng(RNG_SEED)
+    rows = []
+
+    for sym in SYMBOLS:
+        pnl = results[
+            (results['symbol'] == sym) & (results['experiment'] == 'baseline')
+        ]['pnl'].values
+
+        if len(pnl) < 2:
+            log.warning(f'  {sym}: only {len(pnl)} baseline rows — skipping')
+            continue
+
+        boot = np.array([
+            _sharpe(rng.choice(pnl, size=len(pnl), replace=True))
+            for _ in range(N_BOOTSTRAP)
+        ])
+
+        rows.append({
+            'symbol':      sym,
+            'mean_sharpe': float(boot.mean()),
+            'p5':          float(np.percentile(boot, 5)),
+            'p95':         float(np.percentile(boot, 95)),
+            'significant': bool(float(np.percentile(boot, 5)) > 0),
+        })
+        log.info(
+            f'  {sym}: mean={rows[-1]["mean_sharpe"]:.3f} '
+            f'90%CI=[{rows[-1]["p5"]:.3f}, {rows[-1]["p95"]:.3f}]'
+        )
+
+    return pd.DataFrame(rows)
+
+
+def _plot_bootstrap_sharpe(df: pd.DataFrame) -> None:
+    fig, ax = plt.subplots(figsize=(9, 5))
+
+    y_pos  = np.arange(len(df))
+    xerr   = np.array([
+        df['mean_sharpe'].values - df['p5'].values,
+        df['p95'].values - df['mean_sharpe'].values,
+    ])
+    colors = ['#2E7D32' if sig else '#C62828' for sig in df['significant']]
+
+    ax.barh(
+        y_pos, df['mean_sharpe'],
+        xerr=xerr, color=colors, alpha=0.75,
+        edgecolor='white', linewidth=0.8,
+        error_kw=dict(ecolor='black', capsize=6, linewidth=1.5),
+    )
+    ax.axvline(0, color='black', linewidth=0.8, linestyle='--', alpha=0.5)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(df['symbol'].tolist(), fontsize=12)
+    ax.set_xlabel('Annualised Cross-date Sharpe', fontsize=10)
+    ax.set_title(
+        f'Bootstrap Sharpe with 90% Confidence Intervals\n'
+        f'({N_BOOTSTRAP:,} resamples per symbol, baseline experiment)',
+        fontsize=11, fontweight='bold',
+    )
+    ax.grid(axis='x', alpha=0.3, linewidth=0.6)
+    ax.spines[['top', 'right']].set_visible(False)
+
+    x_range = max(abs(df['p5'].min()), abs(df['p95'].max()), 0.5)
+    for i, row in df.iterrows():
+        sig_tag = ' ✓' if row['significant'] else ''
+        ax.text(
+            row['p95'] + 0.03 * x_range,
+            i,
+            f"{row['mean_sharpe']:.2f}  [{row['p5']:.2f}, {row['p95']:.2f}]{sig_tag}",
+            va='center', fontsize=8,
+        )
+
+    plt.tight_layout()
+    plt.savefig(OUT_BOOTSTRAP, dpi=150, bbox_inches='tight')
+    plt.close()
+    log.info(f'Saved: {OUT_BOOTSTRAP}')
+
+
+def _print_bootstrap_table(df: pd.DataFrame) -> None:
+    print()
+    print('═' * 64)
+    print('  Bootstrap Sharpe Confidence Intervals  (1000 resamples)')
+    print('═' * 64)
+    print(f"  {'Symbol':6s}  {'Mean Sharpe':>12}  {'p5':>8}  {'p95':>8}  {'Significant?':>14}")
+    print('  ' + '─' * 58)
+    for _, row in df.iterrows():
+        sig = 'YES (p5 > 0)' if row['significant'] else 'no'
+        print(
+            f"  {row['symbol']:6s}  {row['mean_sharpe']:>12.3f}  "
+            f"{row['p5']:>8.3f}  {row['p95']:>8.3f}  {sig:>14}"
+        )
+    print()
+
+
+# ── Orchestration ─────────────────────────────────────────────────────────────
+
+def run(force: bool = False) -> None:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    missing = [str(p) for p in [CALIB_PATH, RESULTS_PATH] if not p.exists()]
+    if missing:
+        for m in missing:
+            log.error(f'{m} not found. Run backtest/run_all.py first.')
+        sys.exit(1)
+
+    calib   = json.loads(CALIB_PATH.read_text())
+    results = pd.read_parquet(RESULTS_PATH)
+    if 'error' in results.columns:
+        results = results[results['error'].isna()].copy()
+
+    loader = DataLoader(DATA_DIR)
+
+    # Analysis 1
+    log.info(f'Running MC Analysis 1: {N_UNCERTAINTY} parameter-uncertainty simulations on AAPL …')
+    mc1 = _run_parameter_uncertainty(calib, loader)
+    _plot_parameter_uncertainty(mc1)
+
+    # Analysis 2
+    log.info(f'Running MC Analysis 2: {N_BOOTSTRAP:,} bootstrap Sharpe resamples per symbol …')
+    mc2 = _run_bootstrap_sharpe(results)
+    _plot_bootstrap_sharpe(mc2)
+    _print_bootstrap_table(mc2)
+
+    mc2.to_parquet(OUT_BOOTSTRAP_PQ, index=False)
+    log.info(f'Saved bootstrap results → {OUT_BOOTSTRAP_PQ}')
 
 
 if __name__ == '__main__':
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    print("\nRunning Monte Carlo Analysis...")
-    print(f"({N_SIMULATIONS} simulations per scenario)\n")
-
-    all_curves, all_summaries, all_stats = run_all_scenarios_mc(N_SIMULATIONS)
-
-    print_mc_comparison(all_stats)
-
-    print("\nGenerating charts...")
-    plot_mc_pnl_distributions(all_summaries)
-    plot_mc_pnl_curves(all_curves)
-    plot_mc_summary_bars(all_stats)
-
-    # Save full summary to CSV
-    for name, summary in all_summaries.items():
-        fname = name.replace(' ', '_').lower()
-        summary.to_csv(f"{RESULTS_DIR}mc_{fname}.csv", index=False)
-
-    print("\nDone. Check the results/ folder for charts and CSVs.")
+    import argparse
+    parser = argparse.ArgumentParser(description='Run Monte Carlo analysis')
+    parser.add_argument('--force', action='store_true',
+                        help='Recompute even if cache exists')
+    args = parser.parse_args()
+    run(force=args.force)
