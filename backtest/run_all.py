@@ -13,6 +13,7 @@ Usage
 import argparse
 import logging
 import sys
+import traceback
 from pathlib import Path
 
 import pandas as pd
@@ -53,17 +54,25 @@ DATA_DIR     = 'data/raw'
 
 # ── Per-task worker (runs in a separate joblib process) ───────────────────────
 
+_NAN_METRICS = {
+    'pnl': float('nan'), 'sharpe': float('nan'), 'max_drawdown': float('nan'),
+    'fills': 0, 'inv_var': float('nan'), 'spread_capture': float('nan'),
+    'inventory_cost': float('nan'),
+}
+
+
 def _run_one(symbol: str, date: str, exp_name: str, exp_kwargs: dict,
              calib: dict, data_dir: str) -> dict:
     try:
         loader = DataLoader(data_dir)
         nbbo   = loader.load_nbbo(symbol, date)
         result = run_backtest(nbbo, calib[symbol], **exp_kwargs)
+        return {'symbol': symbol, 'date': date, 'experiment': exp_name, **result}
     except Exception as exc:
-        # Workers shouldn't crash the whole run
+        tb = traceback.format_exc()
+        print(f'\n[FAILED] {symbol} {date} {exp_name}\n{tb}', flush=True)
         return {'symbol': symbol, 'date': date, 'experiment': exp_name,
-                'error': str(exc)}
-    return {'symbol': symbol, 'date': date, 'experiment': exp_name, **result}
+                'error': str(exc), **_NAN_METRICS}
 
 
 # ── Orchestration ─────────────────────────────────────────────────────────────

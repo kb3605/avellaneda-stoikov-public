@@ -299,7 +299,12 @@ def run_backtest(
     if vol_regime == 'rolling':
         sigma_arr = _rolling_sigma(mid, window=1800)
     else:
-        sigma_arr = np.full(N, np.std(np.diff(mid)))
+        diffs = np.diff(mid)
+        sigma  = np.nanstd(diffs) or 1e-6    # guard against zero / NaN
+        sigma_arr = np.full(N, sigma)
+
+    if np.any(np.isnan(sigma_arr)):
+        sigma_arr = np.nan_to_num(sigma_arr, nan=1e-6)
 
     # Precompute γσ²  (varies only under rolling vol)
     gamma_sig2 = gamma * sigma_arr ** 2                 # (N,)
@@ -389,11 +394,13 @@ def run_backtest(
     # ── 9. Summary metrics ────────────────────────────────────────────────────
     final_pnl = float(cash + q * mid[-1])
 
-    # Sharpe: annualised from 1-second PnL changes
-    delta = np.diff(pnl_series[1:])
+    # Sharpe: second-level PnL changes annualised to yearly
+    # returns has N elements (including the initial step from zero)
+    returns     = np.diff(pnl_series)          # shape (N,)
+    returns_std = float(np.std(returns))
     sharpe = (
-        float(delta.mean() / delta.std() * np.sqrt(252 * N))
-        if delta.std() > 1e-12 else 0.0
+        float(np.mean(returns) / returns_std * np.sqrt(23400 * 252))
+        if returns_std > 1e-12 else 0.0
     )
 
     # Max drawdown
