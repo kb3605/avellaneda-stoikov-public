@@ -449,15 +449,28 @@ def run_backtest(
         can_bid = (q < q_max)
         can_ask = (q > -q_max)
 
+        # Determine whether each side would fill independently
+        bid_would_fill = (rand_bid[t] < p_bid_t) and can_bid
+        ask_would_fill = (rand_ask[t] < p_ask_t) and can_ask
+
+        # Single-fill-per-step: a real exchange processes one order per event.
+        # When both sides trigger simultaneously, keep only the more aggressive
+        # quote (smaller distance from mid = closer to the market).
+        if bid_would_fill and ask_would_fill:
+            if delta_bid <= delta_ask:
+                ask_would_fill = False
+            else:
+                bid_would_fill = False
+
         # Fill events (commission is a one-way cost: buy costs more, sell yields less)
-        if rand_bid[t] < p_bid_t and can_bid:
+        if bid_would_fill:
             cost      = bid_t + commission   # what we pay
             cash     -= cost
             bid_cost += cost
             q         += 1
             bid_fills += 1
 
-        if rand_ask[t] < p_ask_t and can_ask:
+        if ask_would_fill:
             proceeds  = ask_t - commission   # what we receive
             cash     += proceeds
             ask_rev  += proceeds

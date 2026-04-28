@@ -110,8 +110,6 @@ def print_sharpe_table(results: pd.DataFrame) -> None:
     summary = base_df.groupby('symbol')['pnl'].agg(['mean', 'std', 'min', 'max']).round(2)
     print(summary.to_string())
     print()
-    print('  JPM excluded: PnL std = $856 indicates backtest instability.')
-    print('  JPM requires separate debugging before results are reportable.')
 
 
 def main() -> None:

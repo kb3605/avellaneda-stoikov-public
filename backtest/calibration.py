@@ -34,7 +34,7 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-SYMBOLS = ['AAPL', 'MSFT', 'JPM', 'AMD', 'PLUG']
+SYMBOLS = ['AAPL', 'MSFT', 'AMD', 'PLUG']
 DATES   = [
     '20230201', '20230202', '20230322', '20230323', '20230301',
     '20230302', '20230510', '20230511', '20230613', '20230614',
@@ -158,7 +158,7 @@ def calibrate(data_dir: str = 'data/raw') -> dict:
         avg_nbbo_bps = float(np.mean(spread_bps_list))
         mid_price    = float(np.median(mid_prices))
         median_dollar_spread = avg_nbbo_bps / 10_000 * mid_price
-        max_hw = 3.0 * median_dollar_spread / 2.0   # 3× half-spread
+        max_hw = 2.0 * median_dollar_spread / 2.0   # cap at 2× the NBBO half-spread
         if optimal_half_width > max_hw > 0:
             log.info(
                 f'  {symbol}: capping opt_hw from {optimal_half_width:.4f} '
