@@ -54,7 +54,7 @@ DATA_DIR     = 'data/raw'
 # ── Per-task worker (runs in a separate joblib process) ───────────────────────
 
 def _run_one(symbol: str, date: str, exp_name: str, exp_kwargs: dict,
-             calib: dict, data_dir: str) -> dict | None:
+             calib: dict, data_dir: str) -> dict:
     try:
         loader = DataLoader(data_dir)
         nbbo   = loader.load_nbbo(symbol, date)
