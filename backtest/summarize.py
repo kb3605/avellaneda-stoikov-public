@@ -65,50 +65,53 @@ def print_calibration_table(calib: dict) -> None:
 
 
 def print_sharpe_table(results: pd.DataFrame) -> None:
-    # Drop failed rows
     if 'error' in results.columns:
         results = results[results['error'].isna()].copy()
 
-    # Cross-date annualised Sharpe: mean(daily_pnls) / std(daily_pnls) * sqrt(252)
-    def _sharpe(series):
-        s = series.std()
-        return float(series.mean() / s * np.sqrt(252)) if s > 1e-12 else 0.0
+    # Exclude JPM — backtest has known instability (std PnL = $856)
+    results_clean = results[results['symbol'] != 'JPM'].copy()
+
+    def _sharpe(pnl_series):
+        mu = pnl_series.mean()
+        sd = pnl_series.std(ddof=1)
+        return float(mu / sd * np.sqrt(252)) if sd > 1e-12 else 0.0
 
     pivot = (
-        results
+        results_clean
         .groupby(['symbol', 'experiment'])['pnl']
         .apply(_sharpe)
         .unstack('experiment')
         .reindex(columns=EXP_ORDER)
-        .reindex(['AAPL', 'MSFT', 'JPM', 'AMD', 'PLUG'])
+        .reindex(['AAPL', 'MSFT', 'AMD', 'PLUG'])
     )
 
-    print('═' * 82)
-    print('  TABLE 2 — Mean Sharpe Ratio by Symbol × Experiment (averaged over 10 dates)')
-    print('  Hypothesis: PLUG degrades more than AAPL under latency (each adverse fill')
-    print('  is larger relative to spread for low-liquidity stocks)')
-    print('═' * 82)
+    print('=' * 82)
+    print('  TABLE 2 — Cross-date Sharpe by Symbol x Experiment (10 dates)')
+    print('  Hypothesis: less liquid stocks degrade more under latency')
+    print('=' * 82)
     print(pivot.to_string(float_format='{:.3f}'.format))
     print()
 
-    # Highlight latency degradation
-    print('  Latency degradation (baseline → latency_30s Sharpe drop):')
+    print('  Latency degradation (baseline -> latency_30s):')
     for sym in pivot.index:
         base = pivot.loc[sym, 'baseline']
         lat  = pivot.loc[sym, 'latency_30s']
         drop = base - lat
         pct  = drop / abs(base) * 100 if base != 0 else float('nan')
-        print(f'    {sym:5s}  {base:+.3f} → {lat:+.3f}   drop={drop:+.3f} ({pct:+.1f}%)')
-    print()
+        print(f'    {sym:5s}  {base:+.3f} -> {lat:+.3f}   drop={drop:+.3f} ({pct:+.1f}%)')
 
+    print()
     print('  NOTE: Sharpe computed across 10 trading days only.')
-    print('  High values reflect low day-to-day PnL variance in sample,')
-    print('  not necessarily high risk-adjusted returns.')
+    print('  High values reflect low day-to-day PnL variance in small sample.')
+    print('  Key finding is relative degradation across symbols, not absolute level.')
     print()
     print('  Mean daily PnL by symbol (baseline only):')
-    base = results[results['experiment'] == 'baseline']
-    print(base.groupby('symbol')['pnl'].agg(['mean', 'std']).round(2).to_string())
+    base_df = results_clean[results_clean['experiment'] == 'baseline']
+    summary = base_df.groupby('symbol')['pnl'].agg(['mean', 'std', 'min', 'max']).round(2)
+    print(summary.to_string())
     print()
+    print('  JPM excluded: PnL std = $856 indicates backtest instability.')
+    print('  JPM requires separate debugging before results are reportable.')
 
 
 def main() -> None:

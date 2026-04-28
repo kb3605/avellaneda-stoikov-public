@@ -117,7 +117,7 @@ def calibrate(data_dir: str = 'data/raw') -> dict:
 
     for symbol in SYMBOLS:
         log.info(f'Calibrating {symbol} …')
-        curves, spread_bps_list, tps_list = [], [], []
+        curves, spread_bps_list, tps_list, mid_prices = [], [], [], []
 
         for date in DATES:
             try:
@@ -132,6 +132,7 @@ def calibrate(data_dir: str = 'data/raw') -> dict:
             sp = ((nbbo['best_ask'] - nbbo['best_bid']) / nbbo['mid'] * 10_000).mean()
             spread_bps_list.append(float(sp))
             tps_list.append(len(trades) / (6.5 * 3600))
+            mid_prices.append(float(nbbo['mid'].median()))
 
         if not curves:
             log.warning(f'  no data for {symbol} — skipped')
@@ -150,11 +151,26 @@ def calibrate(data_dir: str = 'data/raw') -> dict:
         else:
             optimal_half_width = d50   # fallback: use 50% fill distance
 
+        # Cap optimal_half_width at 3× the median NBBO half-spread in dollars.
+        # Without this cap, illiquid quotes (JPM: $0.1021) far exceed the actual
+        # NBBO spread ($0.028) and produce near-zero fill rates that cause the
+        # inventory-adjustment to blow up the simulation.
         avg_nbbo_bps = float(np.mean(spread_bps_list))
+        mid_price    = float(np.median(mid_prices))
+        median_dollar_spread = avg_nbbo_bps / 10_000 * mid_price
+        max_hw = 3.0 * median_dollar_spread / 2.0   # 3× half-spread
+        if optimal_half_width > max_hw > 0:
+            log.info(
+                f'  {symbol}: capping opt_hw from {optimal_half_width:.4f} '
+                f'to {max_hw:.4f} (3× NBBO half-spread)'
+            )
+            optimal_half_width = max_hw
+
         out[symbol] = {
             'k':                       round(k, 4),
             'A':                       round(A, 6),
             'avg_spread_bps':          round(avg_nbbo_bps, 4),
+            'mid_price':               round(mid_price, 4),
             'trades_per_sec':          round(float(np.mean(tps_list)), 4),
             'implied_50pct_fill_dist': round(d50, 6),
             'optimal_half_width':      round(optimal_half_width, 6),
@@ -162,7 +178,7 @@ def calibrate(data_dir: str = 'data/raw') -> dict:
         log.info(
             f'  {symbol}: A={A:.4f}  k={k:.2f}  '
             f'd50={d50:.4f}  opt_hw={optimal_half_width:.4f}  '
-            f'spread={avg_nbbo_bps:.2f}bps'
+            f'spread={avg_nbbo_bps:.2f}bps  mid=${mid_price:.2f}'
         )
 
     return out
