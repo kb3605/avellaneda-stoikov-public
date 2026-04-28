@@ -268,12 +268,13 @@ def run_backtest(
       - sigma array (static scalar or rolling 30-min window)
       - gamma * sigma^2 array                          [N]
       - time-remaining array tau                       [N]
-      - base fill probability  p_base = A*exp(-k*δ)   [N or scalar]
       - latency-shifted bid/ask price arrays           [N]
       - all random draws                               [N], [N]
 
-    Inside the loop only inventory-dependent corrections are computed,
-    cutting runtime ~60 % vs a pure Python loop.
+    Inside the loop: inventory-adjusted bid/ask prices are computed, then
+    fill probabilities are derived from the EFFECTIVE distance of each quoted
+    price from the current mid.  This correctly models adverse selection under
+    latency (stale quotes near current mid fill at higher rates).
 
     Parameters
     ----------
@@ -345,9 +346,13 @@ def run_backtest(
         half_spread   = spread_multiplier * median_spread / 2.0
 
     # ── 3. Fill-rate parameters ────────────────────────────────────────────────
-    k      = float(symbol_params['k'])
-    A      = float(symbol_params['A'])
-    p_base = A * np.exp(-k * half_spread)               # fill prob at q=0 (scalar)
+    k = float(symbol_params['k'])
+    A = float(symbol_params['A'])
+    # p_base is the reference fill probability at the nominal half_spread.
+    # It is NOT used directly in the inventory loop — fill probs are recomputed
+    # from the effective distance of each quoted price from the current mid.
+    # (Retained here for the inventory_cost metric below.)
+    p_base = A * np.exp(-k * half_spread)
 
     # ── 4. Time remaining (normalised to [1/N … 1]) ───────────────────────────
     tau = np.linspace(1.0, 1.0 / N, N)                 # (N,)
@@ -414,15 +419,31 @@ def run_backtest(
         inv_adj_prob  = q * gamma_sig2[t] * tau[t]
         inv_adj_price = float(np.clip(inv_adj_prob, -half_spread, half_spread))
 
-        # Inventory-adjusted fill probabilities
-        exp_arg = np.clip(k * inv_adj_prob, -50.0, 50.0)
-        p_bid_t = min(p_base * np.exp(-exp_arg), 1.0)
-        p_ask_t = min(p_base * np.exp(+exp_arg), 1.0)
-
         # Inventory-adjusted quoted prices
         # After clamping, ask_t ∈ [mid, mid+2·hs] and bid_t ∈ [mid-2·hs, mid]
         bid_t = bid_quoted[t] - inv_adj_price
         ask_t = ask_quoted[t] - inv_adj_price
+
+        # Fill probabilities from effective distance of each quoted price from
+        # the CURRENT mid.  This is the key latency fix:
+        #
+        #   No latency : bid_t = S - hs - inv_adj_price
+        #                delta_bid = hs + inv_adj_price  ← same as old formula
+        #
+        #   Latency=30s: bid_t = mid[t-30] - hs - inv_adj_price
+        #                delta_bid = (S - mid[t-30]) + hs + inv_adj_price
+        #                If price drifted UP (S > mid[t-30]):  delta_bid > hs
+        #                  → lower fill prob (bid farther from market) ✓
+        #                If price drifted DOWN (S < mid[t-30]): delta_bid < hs
+        #                  → higher fill prob (adverse selection) ✓
+        #
+        # The old approach used p_base × exp(±k·inv_adj_prob) which ignored the
+        # latency-induced drift in quote distance, producing artificially high
+        # fill probabilities when stale asks drifted close to the current mid.
+        delta_bid = max(float(S - bid_t), 1e-6)
+        delta_ask = max(float(ask_t - S), 1e-6)
+        p_bid_t   = min(A * np.exp(-k * delta_bid), 1.0)
+        p_ask_t   = min(A * np.exp(-k * delta_ask), 1.0)
 
         # Strict one-sided inventory cap: never deepen the breaching side
         can_bid = (q < q_max)

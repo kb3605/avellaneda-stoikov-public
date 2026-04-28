@@ -101,6 +101,15 @@ def print_sharpe_table(results: pd.DataFrame) -> None:
         print(f'    {sym:5s}  {base:+.3f} → {lat:+.3f}   drop={drop:+.3f} ({pct:+.1f}%)')
     print()
 
+    print('  NOTE: Sharpe computed across 10 trading days only.')
+    print('  High values reflect low day-to-day PnL variance in sample,')
+    print('  not necessarily high risk-adjusted returns.')
+    print()
+    print('  Mean daily PnL by symbol (baseline only):')
+    base = results[results['experiment'] == 'baseline']
+    print(base.groupby('symbol')['pnl'].agg(['mean', 'std']).round(2).to_string())
+    print()
+
 
 def main() -> None:
     _check(CALIB_PATH)
