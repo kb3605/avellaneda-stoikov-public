@@ -6,3 +6,5 @@ results/
 .ipynb_checkpoints/
 data/raw/
 
+taq_data.zip
+data/raw/
