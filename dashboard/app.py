@@ -20,11 +20,11 @@ CALIB_PATH        = Path('results/calibration.json')
 IMG_CALIB         = Path('results/calibration_comparison.png')
 IMG_LATENCY       = Path('results/latency_degradation.png')
 IMG_BOXPLOT       = Path('results/daily_pnl_boxplot.png')
-SENS_PARQUET      = Path('results/sensitivity_results.parquet')
-IMG_SENSITIVITY   = Path('results/sensitivity_analysis.png')
-IMG_MC_UNCERTAINTY = Path('results/mc_parameter_uncertainty.png')
-IMG_MC_BOOTSTRAP  = Path('results/mc_bootstrap_sharpe.png')
-MC_BOOTSTRAP_PQ   = Path('results/mc_bootstrap_results.parquet')
+SENS_PARQUET       = Path('results/sensitivity_results.parquet')
+IMG_SENS_COMPARISON = Path('results/sensitivity_comparison.png')
+IMG_MC_COMPARISON  = Path('results/mc_uncertainty_comparison.png')
+IMG_MC_BOOTSTRAP   = Path('results/mc_bootstrap_sharpe.png')
+MC_BOOTSTRAP_PQ    = Path('results/mc_bootstrap_results.parquet')
 
 SYMBOLS   = ['AAPL', 'MSFT', 'AMD', 'PLUG']
 EXP_ORDER = [
@@ -338,39 +338,61 @@ elif page == 'Symbol Deep Dive':
 # ════════════════════════════════════════════════════════════════════════════
 elif page == 'Sensitivity Analysis':
     st.title('One-at-a-Time Sensitivity Analysis')
-    st.caption('AAPL — each parameter varied independently, others held at baseline')
 
-    if not SENS_PARQUET.exists() or not IMG_SENSITIVITY.exists():
+    if not SENS_PARQUET.exists():
         st.warning(
             'Sensitivity results not found.\n\n'
             'Run: `python backtest/run_all.py --sensitivity`'
         )
         st.stop()
 
-    if IMG_SENSITIVITY.exists():
-        st.image(str(IMG_SENSITIVITY), use_container_width=True)
-
-    st.divider()
-    st.subheader('Best Value per Parameter (by Sharpe)')
-
     sens_df = load_sensitivity()
 
-    # For each parameter, show the full sweep and highlight the optimum
-    _PARAM_LABELS = {
+    # ── Comparison plot (all 4 symbols) ──────────────────────────────────────
+    st.subheader('Cross-Symbol Comparison')
+    st.caption(
+        'How does each liquidity tier (AAPL → PLUG) respond to parameter changes?  '
+        'Vertical dashed line = baseline value.'
+    )
+    if IMG_SENS_COMPARISON.exists():
+        st.image(str(IMG_SENS_COMPARISON), use_container_width=True)
+    else:
+        st.info('Rerun `--sensitivity` to regenerate comparison plot.')
+
+    st.divider()
+
+    # ── Individual symbol view ────────────────────────────────────────────────
+    st.subheader(f'Individual Symbol View — {symbol}')
+    sym_img = Path(f'results/sensitivity_{symbol}.png')
+    if sym_img.exists():
+        st.image(str(sym_img), use_container_width=True)
+    else:
+        st.info(f'No image for {symbol} yet. Run `--sensitivity` to generate.')
+
+    st.divider()
+
+    # ── Interactive per-parameter charts (selected symbol) ───────────────────
+    st.subheader(f'Parameter Details — {symbol}')
+    st.caption('Each parameter varied independently; others held at baseline.')
+
+    _PARAM_LABELS_P4 = {
         'gamma':             'Risk-Aversion γ',
         'spread_multiplier': 'Spread Multiplier',
         'q_max':             'Inventory Limit q_max',
         'latency_seconds':   'Latency (seconds)',
     }
-    _BASELINE = dict(gamma=5.0, spread_multiplier=13, q_max=10, latency_seconds=0)
+    _BASELINE_P4 = dict(gamma=5.0, spread_multiplier=13, q_max=10, latency_seconds=0)
 
-    param_tabs = st.tabs([_PARAM_LABELS.get(p, p) for p in sens_df['parameter'].unique()])
-    for tab, param in zip(param_tabs, sens_df['parameter'].unique()):
+    sym_sens = sens_df[sens_df['symbol'] == symbol] if 'symbol' in sens_df.columns else sens_df
+    params_avail = [p for p in _PARAM_LABELS_P4 if p in sym_sens['parameter'].values]
+
+    param_tabs = st.tabs([_PARAM_LABELS_P4[p] for p in params_avail])
+    for tab, param in zip(param_tabs, params_avail):
         with tab:
-            sub = sens_df[sens_df['parameter'] == param].sort_values('value').copy()
-            best_idx  = sub['sharpe'].idxmax()
-            best_val  = sub.loc[best_idx, 'value']
-            base_val  = _BASELINE.get(param)
+            sub      = sym_sens[sym_sens['parameter'] == param].sort_values('value').copy()
+            best_idx = sub['sharpe'].idxmax()
+            best_val = sub.loc[best_idx, 'value']
+            base_val = _BASELINE_P4.get(param)
 
             col_a, col_b = st.columns([2, 1])
             with col_a:
@@ -378,8 +400,7 @@ elif page == 'Sensitivity Analysis':
                 fig_s.add_trace(go.Scatter(
                     x=sub['value'], y=sub['sharpe'],
                     mode='lines+markers', name='Sharpe',
-                    line=dict(color='#1565C0', width=2),
-                    marker=dict(size=7),
+                    line=dict(color='#1565C0', width=2), marker=dict(size=7),
                 ))
                 fig_s.add_trace(go.Scatter(
                     x=sub['value'], y=sub['mean_pnl'],
@@ -394,7 +415,7 @@ elif page == 'Sensitivity Analysis':
                                     annotation_text=f'Baseline={base_val}',
                                     annotation_position='top right')
                 fig_s.update_layout(
-                    xaxis_title=_PARAM_LABELS.get(param, param),
+                    xaxis_title=_PARAM_LABELS_P4.get(param, param),
                     yaxis=dict(title='Cross-date Sharpe', color='#1565C0'),
                     yaxis2=dict(title='Mean Daily PnL ($)', color='#2E7D32',
                                 overlaying='y', side='right'),
@@ -419,9 +440,11 @@ elif page == 'Sensitivity Analysis':
             st.dataframe(
                 sub[['value', 'sharpe', 'mean_pnl', 'mean_fills', 'mean_inv_var']]
                 .rename(columns={
-                    'value': _PARAM_LABELS.get(param, param),
-                    'sharpe': 'Sharpe', 'mean_pnl': 'Mean PnL ($)',
-                    'mean_fills': 'Avg Fills', 'mean_inv_var': 'Avg Inv Var',
+                    'value':        _PARAM_LABELS_P4.get(param, param),
+                    'sharpe':       'Sharpe',
+                    'mean_pnl':     'Mean PnL ($)',
+                    'mean_fills':   'Avg Fills',
+                    'mean_inv_var': 'Avg Inv Var',
                 })
                 .style.format({
                     'Sharpe': '{:.3f}', 'Mean PnL ($)': '${:,.2f}',
@@ -438,32 +461,41 @@ elif page == 'Sensitivity Analysis':
 elif page == 'Monte Carlo':
     st.title('Monte Carlo Analysis')
 
-    missing_mc = [
-        p for p in [IMG_MC_UNCERTAINTY, IMG_MC_BOOTSTRAP, MC_BOOTSTRAP_PQ]
-        if not p.exists()
-    ]
-    if missing_mc:
+    if not MC_BOOTSTRAP_PQ.exists():
         st.warning(
             'Monte Carlo results not found.\n\n'
             'Run: `python backtest/run_all.py --monte-carlo`'
         )
         st.stop()
 
-    # ── Analysis 1 ───────────────────────────────────────────────────────────
-    st.subheader('Analysis 1 — Parameter Uncertainty  (100 simulations, AAPL)')
+    # ── Analysis 1: PnL comparison across symbols ─────────────────────────────
+    st.subheader('Analysis 1 — PnL Distribution Comparison  (100 simulations × 4 symbols)')
     st.caption(
         'γ ~ Uniform(0.5, 8),  spread_mult ~ Uniform(9, 18),  '
-        'q_max ~ Uniform(7, 15).  Each draw run across all 10 AAPL dates.'
+        'q_max ~ Uniform(7, 15).  All panels share the same x-axis scale.'
     )
-    if IMG_MC_UNCERTAINTY.exists():
-        st.image(str(IMG_MC_UNCERTAINTY), use_container_width=True)
+    if IMG_MC_COMPARISON.exists():
+        st.image(str(IMG_MC_COMPARISON), use_container_width=True)
+    else:
+        st.info('Rerun `--monte-carlo` to regenerate comparison plot.')
 
     st.divider()
 
-    # ── Analysis 2 ───────────────────────────────────────────────────────────
+    # ── Individual symbol scatter ─────────────────────────────────────────────
+    st.subheader(f'Parameter Scatter — {symbol}')
+    st.caption('γ vs cross-date Sharpe, coloured by spread_multiplier.')
+    sym_mc_img = Path(f'results/mc_uncertainty_{symbol}.png')
+    if sym_mc_img.exists():
+        st.image(str(sym_mc_img), use_container_width=True)
+    else:
+        st.info(f'No image for {symbol}. Run `--monte-carlo` to generate.')
+
+    st.divider()
+
+    # ── Analysis 2: Bootstrap Sharpe CIs ─────────────────────────────────────
     st.subheader('Analysis 2 — Bootstrap Sharpe Confidence Intervals  (1000 resamples)')
     st.caption(
-        'For each symbol\'s baseline experiment, resample the 10 daily PnL values '
+        "For each symbol's baseline experiment, resample the 10 daily PnL values "
         '1000 times with replacement.  Green = p5 > 0 (statistically positive Sharpe).'
     )
     if IMG_MC_BOOTSTRAP.exists():
