@@ -1,13 +1,14 @@
 """
-One-at-a-time (OAT) sensitivity analysis on the A-S model using AAPL TAQ data.
+One-at-a-time (OAT) sensitivity analysis across all 4 symbols.
 
-Parameters swept (one at a time, all others held at baseline):
-  gamma, spread_multiplier, q_max, latency_seconds
+Each symbol uses its own calibrated k, A, and optimal_half_width.
+Sweeps: gamma, spread_multiplier, q_max, latency_seconds.
 
 Outputs
 -------
-  results/sensitivity_results.parquet
-  results/sensitivity_analysis.png
+  results/sensitivity_results.parquet    symbol, parameter, value, sharpe, …
+  results/sensitivity_{SYM}.png          per-symbol 2×2 dual-axis chart
+  results/sensitivity_comparison.png     4 subplots × 4 symbol lines
 
 Usage
 -----
@@ -37,8 +38,8 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-SYMBOL   = 'AAPL'
-DATES    = [
+SYMBOLS = ['AAPL', 'MSFT', 'AMD', 'PLUG']
+DATES   = [
     '20230201', '20230202', '20230322', '20230323', '20230301',
     '20230302', '20230510', '20230511', '20230613', '20230614',
 ]
@@ -46,7 +47,6 @@ DATA_DIR    = 'data/raw'
 CALIB_PATH  = Path('results/calibration.json')
 OUT_DIR     = Path('results')
 OUT_PARQUET = OUT_DIR / 'sensitivity_results.parquet'
-OUT_PNG     = OUT_DIR / 'sensitivity_analysis.png'
 
 BASELINE = dict(gamma=5.0, spread_multiplier=13, q_max=10, latency_seconds=0)
 
@@ -63,7 +63,11 @@ _PARAM_LABELS = {
     'q_max':             'Inventory Limit  q_max',
     'latency_seconds':   'Latency  (seconds)',
 }
+_SYM_COLORS  = {'AAPL': '#1565C0', 'MSFT': '#2E7D32', 'AMD': '#E65100', 'PLUG': '#880E4F'}
+_SYM_MARKERS = {'AAPL': 'o',       'MSFT': 's',       'AMD': '^',       'PLUG': 'D'}
 
+
+# ── Core helpers ──────────────────────────────────────────────────────────────
 
 def _cross_date_sharpe(pnl_list: list) -> float:
     arr = np.array(pnl_list, dtype=float)
@@ -73,6 +77,7 @@ def _cross_date_sharpe(pnl_list: list) -> float:
 
 
 def _run_sweep(
+    symbol: str,
     param_name: str,
     values: list,
     sym_params: dict,
@@ -89,10 +94,7 @@ def _run_sweep(
         if param_name == 'spread_multiplier':
             sp['optimal_half_width'] = 0.0
 
-        pnl_list     = []
-        fills_list   = []
-        inv_var_list = []
-
+        pnl_list, fills_list, inv_var_list = [], [], []
         for date, nbbo in nbbo_by_date.items():
             r = run_backtest(nbbo, sp, **kwargs)
             pnl_list.append(r['pnl'])
@@ -101,6 +103,7 @@ def _run_sweep(
 
         sharpe = _cross_date_sharpe(pnl_list)
         rows.append({
+            'symbol':       symbol,
             'parameter':    param_name,
             'value':        float(val),
             'mean_pnl':     float(np.mean(pnl_list)),
@@ -108,17 +111,43 @@ def _run_sweep(
             'mean_fills':   float(np.mean(fills_list)),
             'mean_inv_var': float(np.mean(inv_var_list)),
         })
-        log.info(f'  {param_name}={val:>6}: sharpe={sharpe:+.3f}  pnl=${rows[-1]["mean_pnl"]:,.2f}')
+        log.info(f'  [{symbol}] {param_name}={val:>6}: sharpe={sharpe:+.3f}  pnl=${rows[-1]["mean_pnl"]:,.2f}')
 
     return rows
 
 
-def _plot(df: pd.DataFrame) -> None:
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-    axes_flat = axes.ravel()
+def _run_symbol(symbol: str, calib: dict, loader: DataLoader) -> list:
+    sym_params   = calib[symbol]
+    nbbo_by_date = {}
+    for date in DATES:
+        try:
+            nbbo_by_date[date] = loader.load_nbbo(symbol, date)
+        except FileNotFoundError:
+            log.warning(f'Missing NBBO for {symbol} {date} — skipped')
 
-    for ax, param in zip(axes_flat, SWEEPS):
-        sub = df[df['parameter'] == param].sort_values('value')
+    if not nbbo_by_date:
+        log.warning(f'No data found for {symbol} — skipped entirely')
+        return []
+
+    n_bt = sum(len(v) for v in SWEEPS.values()) * len(nbbo_by_date)
+    log.info(f'Sweeping {symbol} ({len(nbbo_by_date)} dates, ~{n_bt} backtests) …')
+    rows = []
+    for param_name, values in SWEEPS.items():
+        rows.extend(_run_sweep(symbol, param_name, values, sym_params, nbbo_by_date))
+    return rows
+
+
+# ── Plotting ──────────────────────────────────────────────────────────────────
+
+def _plot_symbol(df: pd.DataFrame, symbol: str) -> None:
+    """2×2 dual-axis OAT chart for a single symbol."""
+    out    = OUT_DIR / f'sensitivity_{symbol}.png'
+    sub_df = df[df['symbol'] == symbol]
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+    for ax, param in zip(axes.ravel(), SWEEPS):
+        sub = sub_df[sub_df['parameter'] == param].sort_values('value')
         ax2 = ax.twinx()
 
         l1, = ax.plot(sub['value'], sub['sharpe'],
@@ -143,68 +172,108 @@ def _plot(df: pd.DataFrame) -> None:
         ax.grid(alpha=0.3, linewidth=0.6)
         ax.spines[['top']].set_visible(False)
         ax2.spines[['top']].set_visible(False)
-
-        handles = [l1, l2]
-        ax.legend(handles, [h.get_label() for h in handles], fontsize=8)
+        ax.legend([l1, l2], [l1.get_label(), l2.get_label()], fontsize=8)
 
     bl = BASELINE
     fig.suptitle(
-        f'One-at-a-Time Sensitivity Analysis — {SYMBOL}\n'
+        f'One-at-a-Time Sensitivity Analysis — {symbol}\n'
         f'Baseline: γ={bl["gamma"]}, spread_mult={bl["spread_multiplier"]}, '
         f'q_max={bl["q_max"]}, latency={bl["latency_seconds"]}s',
         fontsize=12, fontweight='bold',
     )
     plt.tight_layout()
-    plt.savefig(OUT_PNG, dpi=150, bbox_inches='tight')
+    plt.savefig(out, dpi=150, bbox_inches='tight')
     plt.close()
-    log.info(f'Saved: {OUT_PNG}')
+    log.info(f'Saved: {out}')
 
+
+def _plot_comparison(df: pd.DataFrame) -> None:
+    """4-subplot comparison chart: one subplot per parameter, 4 symbol lines each."""
+    out = OUT_DIR / 'sensitivity_comparison.png'
+
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+    for ax, param in zip(axes.ravel(), SWEEPS):
+        for sym in SYMBOLS:
+            sub = df[(df['symbol'] == sym) & (df['parameter'] == param)].sort_values('value')
+            if sub.empty:
+                continue
+            ax.plot(
+                sub['value'], sub['sharpe'],
+                marker=_SYM_MARKERS[sym], linewidth=2, markersize=6,
+                color=_SYM_COLORS[sym], label=sym,
+            )
+
+        baseline_val = BASELINE.get(param)
+        if baseline_val is not None:
+            ax.axvline(baseline_val, color='black', linestyle='--',
+                       linewidth=1.0, alpha=0.45, label=f'Baseline = {baseline_val}')
+
+        ax.axhline(0, color='black', linewidth=0.5, alpha=0.3)
+        ax.set_title(_PARAM_LABELS[param], fontsize=12, fontweight='bold', pad=8)
+        ax.set_xlabel(_PARAM_LABELS[param], fontsize=9)
+        ax.set_ylabel('Cross-date Sharpe', fontsize=9)
+        ax.grid(alpha=0.3, linewidth=0.6)
+        ax.spines[['top', 'right']].set_visible(False)
+        ax.legend(fontsize=8)
+
+    fig.suptitle(
+        'Sensitivity Analysis — Cross-date Sharpe by Symbol\n'
+        'How does each liquidity tier respond to parameter changes?',
+        fontsize=12, fontweight='bold',
+    )
+    plt.tight_layout()
+    plt.savefig(out, dpi=150, bbox_inches='tight')
+    plt.close()
+    log.info(f'Saved: {out}')
+
+
+# ── Orchestration ─────────────────────────────────────────────────────────────
 
 def run(force: bool = False) -> pd.DataFrame:
     if not force and OUT_PARQUET.exists():
-        log.info(f'Loading cached sensitivity results from {OUT_PARQUET}')
         df = pd.read_parquet(OUT_PARQUET)
-        _plot(df)
-        return df
+        if 'symbol' in df.columns:
+            log.info(f'Loading cached sensitivity results from {OUT_PARQUET}')
+            for sym in SYMBOLS:
+                if sym in df['symbol'].values:
+                    _plot_symbol(df, sym)
+            _plot_comparison(df)
+            return df
 
     if not CALIB_PATH.exists():
         log.error(f'{CALIB_PATH} not found. Run backtest/run_all.py first.')
         sys.exit(1)
 
-    calib      = json.loads(CALIB_PATH.read_text())
-    sym_params = calib[SYMBOL]
-
-    loader       = DataLoader(DATA_DIR)
-    nbbo_by_date = {}
-    for date in DATES:
-        try:
-            nbbo_by_date[date] = loader.load_nbbo(SYMBOL, date)
-        except FileNotFoundError:
-            log.warning(f'Missing NBBO for {SYMBOL} {date} — skipped')
-
-    if not nbbo_by_date:
-        log.error(f'No {SYMBOL} data found in {DATA_DIR}')
-        sys.exit(1)
-
-    log.info(f'Loaded {len(nbbo_by_date)} AAPL dates. Running {sum(len(v) for v in SWEEPS.values())} backtests...')
+    calib  = json.loads(CALIB_PATH.read_text())
+    loader = DataLoader(DATA_DIR)
 
     all_rows = []
-    for param_name, values in SWEEPS.items():
-        log.info(f'Sweeping {param_name} → {values}')
-        all_rows.extend(_run_sweep(param_name, values, sym_params, nbbo_by_date))
+    for sym in SYMBOLS:
+        if sym not in calib:
+            log.warning(f'{sym} not in calibration — skipped')
+            continue
+        all_rows.extend(_run_symbol(sym, calib, loader))
+
+    if not all_rows:
+        log.error('No results computed — check that data/raw/ is populated.')
+        sys.exit(1)
 
     df = pd.DataFrame(all_rows)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     df.to_parquet(OUT_PARQUET, index=False)
     log.info(f'Saved {len(df)} rows → {OUT_PARQUET}')
 
-    _plot(df)
+    for sym in SYMBOLS:
+        if sym in df['symbol'].values:
+            _plot_symbol(df, sym)
+    _plot_comparison(df)
     return df
 
 
 if __name__ == '__main__':
     import argparse
-    parser = argparse.ArgumentParser(description='Run OAT sensitivity analysis on AAPL')
+    parser = argparse.ArgumentParser(description='Run OAT sensitivity analysis for all symbols')
     parser.add_argument('--force', action='store_true',
                         help='Recompute even if cache exists')
     args = parser.parse_args()
