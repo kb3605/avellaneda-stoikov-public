@@ -44,6 +44,11 @@ DISTANCES        = np.arange(0.001, 0.101, 0.001)   # 100 distance levels
 SAMPLES_PER_DAY  = 3_000
 RESULTS_PATH     = Path('results/calibration.json')
 
+# Target fill rate: ~300 fills/day per side  →  300 / 23400 ≈ 0.01282 per second
+# Solve A * exp(-k * d) = target_p  →  d = ln(A / target_p) / k
+_TARGET_FILLS_PER_DAY = 300.0
+_TARGET_P             = _TARGET_FILLS_PER_DAY / 23_400.0
+
 
 # ── Core computation ───────────────────────────────────────────────────────────
 
@@ -138,16 +143,26 @@ def calibrate(data_dir: str = 'data/raw') -> dict:
         # 50% fill distance: A*exp(-k*d) = 0.5 → d = ln(2A)/k (only if 2A > 1)
         d50 = float(np.log(2 * A) / k) if (A > 0 and k > 0 and 2 * A > 1) else 0.0
 
+        # Optimal half-width that targets ~300 fills/day per side
+        # Derived from: A * exp(-k * d) = target_p  →  d = ln(A / target_p) / k
+        if A > _TARGET_P and k > 0:
+            optimal_half_width = float(np.log(A / _TARGET_P) / k)
+        else:
+            optimal_half_width = d50   # fallback: use 50% fill distance
+
+        avg_nbbo_bps = float(np.mean(spread_bps_list))
         out[symbol] = {
             'k':                       round(k, 4),
             'A':                       round(A, 6),
-            'avg_spread_bps':          round(float(np.mean(spread_bps_list)), 4),
+            'avg_spread_bps':          round(avg_nbbo_bps, 4),
             'trades_per_sec':          round(float(np.mean(tps_list)), 4),
             'implied_50pct_fill_dist': round(d50, 6),
+            'optimal_half_width':      round(optimal_half_width, 6),
         }
         log.info(
             f'  {symbol}: A={A:.4f}  k={k:.2f}  '
-            f'd50={d50:.4f}  spread={np.mean(spread_bps_list):.2f}bps'
+            f'd50={d50:.4f}  opt_hw={optimal_half_width:.4f}  '
+            f'spread={avg_nbbo_bps:.2f}bps'
         )
 
     return out

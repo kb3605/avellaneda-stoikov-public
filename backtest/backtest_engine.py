@@ -309,10 +309,15 @@ def run_backtest(
     # Precompute γσ²  (varies only under rolling vol)
     gamma_sig2 = gamma * sigma_arr ** 2                 # (N,)
 
-    # ── 2. Spread & half-spread ────────────────────────────────────────────────
-    nbbo_spread   = nbbo_df['best_ask'].values - nbbo_df['best_bid'].values
-    median_spread = float(np.median(nbbo_spread))
-    half_spread   = spread_multiplier * median_spread / 2.0
+    # ── 2. Half-spread ────────────────────────────────────────────────────────
+    # Use per-symbol optimal_half_width (calibrated to ~300 fills/day) when
+    # available; fall back to spread_multiplier × median NBBO half-spread.
+    if symbol_params.get('optimal_half_width', 0.0) > 0.0:
+        half_spread = float(symbol_params['optimal_half_width'])
+    else:
+        nbbo_spread   = nbbo_df['best_ask'].values - nbbo_df['best_bid'].values
+        median_spread = float(np.median(nbbo_spread))
+        half_spread   = spread_multiplier * median_spread / 2.0
 
     # ── 3. Fill-rate parameters ────────────────────────────────────────────────
     k      = float(symbol_params['k'])
@@ -394,14 +399,12 @@ def run_backtest(
     # ── 9. Summary metrics ────────────────────────────────────────────────────
     final_pnl = float(cash + q * mid[-1])
 
-    # Sharpe: second-level PnL changes annualised to yearly
-    # returns has N elements (including the initial step from zero)
-    returns     = np.diff(pnl_series)          # shape (N,)
-    returns_std = float(np.std(returns))
-    sharpe = (
-        float(np.mean(returns) / returns_std * np.sqrt(23400 * 252))
-        if returns_std > 1e-12 else 0.0
-    )
+    # Per-day Sharpe proxy: final PnL normalised by expected daily vol.
+    # The true cross-date Sharpe is computed in summarize.py from the
+    # 'pnl' column across all 10 dates (mean/std * sqrt(252)).
+    returns_std = float(np.std(np.diff(pnl_series)))
+    daily_vol   = returns_std * np.sqrt(N)     # σ_per_sec × √N = expected daily σ
+    sharpe      = round(final_pnl / daily_vol, 4) if daily_vol > 1e-12 else 0.0
 
     # Max drawdown
     running_max  = np.maximum.accumulate(pnl_series)

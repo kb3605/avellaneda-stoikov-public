@@ -69,11 +69,15 @@ def print_sharpe_table(results: pd.DataFrame) -> None:
     if 'error' in results.columns:
         results = results[results['error'].isna()].copy()
 
-    # Mean Sharpe across dates, by symbol × experiment
+    # Cross-date annualised Sharpe: mean(daily_pnls) / std(daily_pnls) * sqrt(252)
+    def _sharpe(series):
+        s = series.std()
+        return float(series.mean() / s * np.sqrt(252)) if s > 1e-12 else 0.0
+
     pivot = (
         results
-        .groupby(['symbol', 'experiment'])['sharpe']
-        .mean()
+        .groupby(['symbol', 'experiment'])['pnl']
+        .apply(_sharpe)
         .unstack('experiment')
         .reindex(columns=EXP_ORDER)
         .reindex(['AAPL', 'MSFT', 'JPM', 'AMD', 'PLUG'])
