@@ -1,221 +1,211 @@
-# backtest/sensitivity.py
-# ─────────────────────────────────────────────────────────────────────────────
-# Sensitivity analysis for the Avellaneda-Stoikov model.
-#
-# What is sensitivity analysis?
-# It answers the question: "How much do results change when we vary
-# one parameter at a time, holding everything else fixed?"
-#
-# Why does this matter for your grade?
-# The professor explicitly requires sensitivity analysis. It shows you
-# understand WHICH parameters drive performance and HOW MUCH.
-# It also protects against overfitting — if results only work for one
-# exact parameter value, the strategy is fragile.
-#
-# We test sensitivity to:
-#   1. Risk aversion (gamma)    — core AS model parameter
-#   2. Volatility (sigma)       — market condition parameter
-#   3. Latency (steps)          — execution friction parameter
-#   4. Transaction costs        — execution friction parameter
-# ─────────────────────────────────────────────────────────────────────────────
+"""
+One-at-a-time (OAT) sensitivity analysis on the A-S model using AAPL TAQ data.
 
-import numpy as np
-import pandas as pd
+Parameters swept (one at a time, all others held at baseline):
+  gamma, spread_multiplier, q_max, latency_seconds
+
+Outputs
+-------
+  results/sensitivity_results.parquet
+  results/sensitivity_analysis.png
+
+Usage
+-----
+    python backtest/sensitivity.py
+    python backtest/sensitivity.py --force
+"""
+
+import json
+import logging
+import sys
+from pathlib import Path
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import os
+import numpy as np
+import pandas as pd
 
-from backtest.backtest_engine import BacktestEngine, compute_metrics
-from data.market_simulator import MarketSimulator
-from strategy.as_strategy import AvellanedaStoikovStrategy
-from execution.execution_simulator import ExecutionSimulator
-from config import SIGMA, GAMMA, K, LAMBDA, RANDOM_SEED, RESULTS_DIR, N_SIMULATIONS
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from backtest.backtest_engine import run_backtest
+from data.market_simulator import DataLoader
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s  %(levelname)-8s  %(message)s',
+    datefmt='%H:%M:%S',
+)
+log = logging.getLogger(__name__)
+
+SYMBOL   = 'AAPL'
+DATES    = [
+    '20230201', '20230202', '20230322', '20230323', '20230301',
+    '20230302', '20230510', '20230511', '20230613', '20230614',
+]
+DATA_DIR    = 'data/raw'
+CALIB_PATH  = Path('results/calibration.json')
+OUT_DIR     = Path('results')
+OUT_PARQUET = OUT_DIR / 'sensitivity_results.parquet'
+OUT_PNG     = OUT_DIR / 'sensitivity_analysis.png'
+
+BASELINE = dict(gamma=5.0, spread_multiplier=13, q_max=10, latency_seconds=0)
+
+SWEEPS = {
+    'gamma':             [0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0],
+    'spread_multiplier': [5, 7, 9, 11, 13, 15, 18, 22],
+    'q_max':             [3, 5, 7, 10, 15, 20],
+    'latency_seconds':   [0, 1, 5, 10, 20, 30, 45, 60],
+}
+
+_PARAM_LABELS = {
+    'gamma':             'Risk-Aversion  γ',
+    'spread_multiplier': 'Spread Multiplier',
+    'q_max':             'Inventory Limit  q_max',
+    'latency_seconds':   'Latency  (seconds)',
+}
 
 
-def run_sensitivity(param_name, param_values, n_runs=50):
-    """
-    Run Monte Carlo for each value of a parameter and collect results.
+def _cross_date_sharpe(pnl_list: list) -> float:
+    arr = np.array(pnl_list, dtype=float)
+    mu  = arr.mean()
+    sd  = arr.std(ddof=1)
+    return float(mu / sd * np.sqrt(252)) if sd > 1e-12 else 0.0
 
-    Parameters
-    ----------
-    param_name : str
-        One of: 'gamma', 'sigma', 'latency', 'transaction_cost'
-    param_values : list
-        Values to test for the parameter
-    n_runs : int
-        Monte Carlo runs per parameter value (50 is enough for sensitivity)
 
-    Returns
-    -------
-    results : pd.DataFrame
-        One row per parameter value with mean/median/std of key metrics
-    """
+def _run_sweep(
+    param_name: str,
+    values: list,
+    sym_params: dict,
+    nbbo_by_date: dict,
+) -> list:
     rows = []
+    for val in values:
+        kwargs = dict(BASELINE)
+        kwargs[param_name] = val
 
-    for val in param_values:
-        pnl_list, sharpe_list, dd_list, fill_list = [], [], [], []
+        # optimal_half_width overrides spread_multiplier in the engine;
+        # clear it so the spread_multiplier sweep actually varies the half-spread.
+        sp = dict(sym_params)
+        if param_name == 'spread_multiplier':
+            sp['optimal_half_width'] = 0.0
 
-        for i in range(n_runs):
-            seed = RANDOM_SEED + i
+        pnl_list     = []
+        fills_list   = []
+        inv_var_list = []
 
-            # Build components with the varied parameter
-            if param_name == 'gamma':
-                market   = MarketSimulator(sigma=SIGMA, seed=seed)
-                strategy = AvellanedaStoikovStrategy(gamma=val, k=K, sigma=SIGMA)
-                executor = ExecutionSimulator(use_transaction_costs=False,
-                                             use_latency=False)
+        for date, nbbo in nbbo_by_date.items():
+            r = run_backtest(nbbo, sp, **kwargs)
+            pnl_list.append(r['pnl'])
+            fills_list.append(r['fills'])
+            inv_var_list.append(r['inv_var'])
 
-            elif param_name == 'sigma':
-                market   = MarketSimulator(sigma=val, seed=seed)
-                strategy = AvellanedaStoikovStrategy(gamma=GAMMA, k=K, sigma=val)
-                executor = ExecutionSimulator(use_transaction_costs=False,
-                                             use_latency=False)
-
-            elif param_name == 'latency':
-                market   = MarketSimulator(sigma=SIGMA, seed=seed)
-                strategy = AvellanedaStoikovStrategy(gamma=GAMMA, k=K, sigma=SIGMA)
-                executor = ExecutionSimulator(
-                    use_transaction_costs=False,
-                    use_latency=(val > 0),
-                    latency_steps=int(val)
-                )
-
-            elif param_name == 'transaction_cost':
-                market   = MarketSimulator(sigma=SIGMA, seed=seed)
-                strategy = AvellanedaStoikovStrategy(gamma=GAMMA, k=K, sigma=SIGMA)
-                executor = ExecutionSimulator(
-                    use_transaction_costs=True,
-                    transaction_cost=val,
-                    use_latency=False
-                )
-
-            engine = BacktestEngine(market, strategy, executor)
-            df     = engine.run()
-            m      = compute_metrics(df)
-
-            pnl_list.append(m['final_pnl'])
-            sharpe_list.append(m['sharpe_ratio'])
-            dd_list.append(m['max_drawdown'])
-            fill_list.append(m['fill_rate'])
-
+        sharpe = _cross_date_sharpe(pnl_list)
         rows.append({
-            'param_value':   val,
-            'pnl_mean':      np.mean(pnl_list),
-            'pnl_median':    np.median(pnl_list),
-            'pnl_std':       np.std(pnl_list),
-            'sharpe_mean':   np.mean(sharpe_list),
-            'sharpe_median': np.median(sharpe_list),
-            'max_drawdown':  np.mean(dd_list),
-            'fill_rate':     np.mean(fill_list),
-            'prob_loss':     np.mean([p < 0 for p in pnl_list]),
+            'parameter':    param_name,
+            'value':        float(val),
+            'mean_pnl':     float(np.mean(pnl_list)),
+            'sharpe':       sharpe,
+            'mean_fills':   float(np.mean(fills_list)),
+            'mean_inv_var': float(np.mean(inv_var_list)),
         })
+        log.info(f'  {param_name}={val:>6}: sharpe={sharpe:+.3f}  pnl=${rows[-1]["mean_pnl"]:,.2f}')
 
-    return pd.DataFrame(rows)
+    return rows
 
 
-def plot_sensitivity(results_dict, save_path=None):
-    """
-    Plot sensitivity charts — one panel per parameter.
-    Shows median PnL and Sharpe as each parameter varies.
-    """
-    params = list(results_dict.keys())
-    n = len(params)
+def _plot(df: pd.DataFrame) -> None:
+    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+    axes_flat = axes.ravel()
 
-    fig, axes = plt.subplots(2, n, figsize=(5 * n, 8))
+    for ax, param in zip(axes_flat, SWEEPS):
+        sub = df[df['parameter'] == param].sort_values('value')
+        ax2 = ax.twinx()
 
-    param_labels = {
-        'gamma':            'Risk Aversion (γ)',
-        'sigma':            'Volatility (σ)',
-        'latency':          'Latency (steps)',
-        'transaction_cost': 'Transaction Cost',
-    }
-    colors = ['#2196F3', '#F44336', '#FF9800', '#4CAF50']
+        l1, = ax.plot(sub['value'], sub['sharpe'],
+                      'o-', color='#1565C0', linewidth=2, markersize=6,
+                      label='Cross-date Sharpe')
+        l2, = ax2.plot(sub['value'], sub['mean_pnl'],
+                       's--', color='#2E7D32', linewidth=2, markersize=6,
+                       label='Mean Daily PnL ($)')
 
-    for col, (param, df) in enumerate(results_dict.items()):
-        color = colors[col]
-        label = param_labels.get(param, param)
+        baseline_val = BASELINE.get(param)
+        if baseline_val is not None:
+            ax.axvline(baseline_val, color='#E53935', linestyle='--',
+                       linewidth=1.4, alpha=0.8, label=f'Baseline = {baseline_val}')
 
-        # Top row: Median PnL
-        ax1 = axes[0][col]
-        ax1.plot(df['param_value'], df['pnl_median'],
-                 color=color, linewidth=2.5, marker='o', markersize=6)
-        ax1.fill_between(
-            df['param_value'],
-            df['pnl_median'] - df['pnl_std'],
-            df['pnl_median'] + df['pnl_std'],
-            color=color, alpha=0.2, label='±1 std'
-        )
-        ax1.axhline(0, color='black', linewidth=0.8, linestyle='--')
-        ax1.set_title(f'Sensitivity to {label}', fontweight='bold')
-        ax1.set_xlabel(label)
-        ax1.set_ylabel('Median PnL')
-        ax1.legend(fontsize=8)
-        ax1.grid(True, alpha=0.3)
+        ax.axhline(0, color='black', linewidth=0.5, alpha=0.35)
+        ax.set_title(_PARAM_LABELS[param], fontsize=12, fontweight='bold', pad=8)
+        ax.set_xlabel(_PARAM_LABELS[param], fontsize=9)
+        ax.set_ylabel('Cross-date Sharpe', color='#1565C0', fontsize=9)
+        ax2.set_ylabel('Mean Daily PnL ($)', color='#2E7D32', fontsize=9)
+        ax.tick_params(axis='y', labelcolor='#1565C0')
+        ax2.tick_params(axis='y', labelcolor='#2E7D32')
+        ax.grid(alpha=0.3, linewidth=0.6)
+        ax.spines[['top']].set_visible(False)
+        ax2.spines[['top']].set_visible(False)
 
-        # Bottom row: Median Sharpe
-        ax2 = axes[1][col]
-        ax2.plot(df['param_value'], df['sharpe_median'],
-                 color=color, linewidth=2.5, marker='s', markersize=6)
-        ax2.axhline(0, color='black', linewidth=0.8, linestyle='--')
-        ax2.set_xlabel(label)
-        ax2.set_ylabel('Median Sharpe Ratio')
-        ax2.grid(True, alpha=0.3)
+        handles = [l1, l2]
+        ax.legend(handles, [h.get_label() for h in handles], fontsize=8)
 
-    plt.suptitle('Sensitivity Analysis — Impact of Key Parameters on Performance',
-                 fontsize=13, fontweight='bold', y=1.01)
+    bl = BASELINE
+    fig.suptitle(
+        f'One-at-a-Time Sensitivity Analysis — {SYMBOL}\n'
+        f'Baseline: γ={bl["gamma"]}, spread_mult={bl["spread_multiplier"]}, '
+        f'q_max={bl["q_max"]}, latency={bl["latency_seconds"]}s',
+        fontsize=12, fontweight='bold',
+    )
     plt.tight_layout()
-
-    path = save_path or f"{RESULTS_DIR}sensitivity_analysis.png"
-    plt.savefig(path, dpi=150, bbox_inches='tight')
+    plt.savefig(OUT_PNG, dpi=150, bbox_inches='tight')
     plt.close()
-    print(f"  Saved: {path}")
+    log.info(f'Saved: {OUT_PNG}')
 
 
-def print_sensitivity_summary(results_dict):
-    """Print a readable summary of sensitivity results."""
-    param_labels = {
-        'gamma':            'Risk Aversion (γ)',
-        'sigma':            'Volatility (σ)',
-        'latency':          'Latency (steps)',
-        'transaction_cost': 'Transaction Cost',
-    }
+def run(force: bool = False) -> pd.DataFrame:
+    if not force and OUT_PARQUET.exists():
+        log.info(f'Loading cached sensitivity results from {OUT_PARQUET}')
+        df = pd.read_parquet(OUT_PARQUET)
+        _plot(df)
+        return df
 
-    for param, df in results_dict.items():
-        label = param_labels.get(param, param)
-        print(f"\n{'─'*55}")
-        print(f"Sensitivity to {label}")
-        print(f"{'─'*55}")
-        print(f"{'Value':>12} {'Median PnL':>12} {'Sharpe':>10} {'P(Loss)':>10}")
-        for _, row in df.iterrows():
-            print(f"{row['param_value']:>12.4f} {row['pnl_median']:>12.4f} "
-                  f"{row['sharpe_median']:>10.4f} {row['prob_loss']:>9.1%}")
+    if not CALIB_PATH.exists():
+        log.error(f'{CALIB_PATH} not found. Run backtest/run_all.py first.')
+        sys.exit(1)
+
+    calib      = json.loads(CALIB_PATH.read_text())
+    sym_params = calib[SYMBOL]
+
+    loader       = DataLoader(DATA_DIR)
+    nbbo_by_date = {}
+    for date in DATES:
+        try:
+            nbbo_by_date[date] = loader.load_nbbo(SYMBOL, date)
+        except FileNotFoundError:
+            log.warning(f'Missing NBBO for {SYMBOL} {date} — skipped')
+
+    if not nbbo_by_date:
+        log.error(f'No {SYMBOL} data found in {DATA_DIR}')
+        sys.exit(1)
+
+    log.info(f'Loaded {len(nbbo_by_date)} AAPL dates. Running {sum(len(v) for v in SWEEPS.values())} backtests...')
+
+    all_rows = []
+    for param_name, values in SWEEPS.items():
+        log.info(f'Sweeping {param_name} → {values}')
+        all_rows.extend(_run_sweep(param_name, values, sym_params, nbbo_by_date))
+
+    df = pd.DataFrame(all_rows)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(OUT_PARQUET, index=False)
+    log.info(f'Saved {len(df)} rows → {OUT_PARQUET}')
+
+    _plot(df)
+    return df
 
 
 if __name__ == '__main__':
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    print("\nRunning Sensitivity Analysis...")
-    print("(50 simulations per parameter value)\n")
-
-    # Define parameter ranges to test
-    param_ranges = {
-        'gamma':            [0.01, 0.05, 0.1, 0.2, 0.5, 1.0],
-        'sigma':            [0.5, 1.0, 1.5, 2.0, 3.0, 4.0],
-        'latency':          [0, 1, 2, 3, 5, 10],
-        'transaction_cost': [0.0, 0.001, 0.002, 0.005, 0.01, 0.02],
-    }
-
-    results_dict = {}
-
-    for param, values in param_ranges.items():
-        print(f"  Testing {param}: {values}")
-        df = run_sensitivity(param, values, n_runs=50)
-        results_dict[param] = df
-        df.to_csv(f"{RESULTS_DIR}sensitivity_{param}.csv", index=False)
-
-    print_sensitivity_summary(results_dict)
-
-    print("\nGenerating sensitivity chart...")
-    plot_sensitivity(results_dict)
-
-    print("\nDone. Check results/sensitivity_analysis.png")
+    import argparse
+    parser = argparse.ArgumentParser(description='Run OAT sensitivity analysis on AAPL')
+    parser.add_argument('--force', action='store_true',
+                        help='Recompute even if cache exists')
+    args = parser.parse_args()
+    run(force=args.force)
