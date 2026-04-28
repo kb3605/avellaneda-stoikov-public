@@ -71,9 +71,9 @@ def _fill_rate_curve(nbbo, trades, n_samples: int,
     idx_ints = rng.choice(n, size=min(n_samples, n), replace=False)
     sampled_ts = nbbo.index[idx_ints]
 
-    mid_s = nbbo['mid'].iloc[idx_ints].values            # (S,)
-    tmin  = by_sec.reindex(sampled_ts)['min'].values     # (S,) — NaN if no trade
-    tmax  = by_sec.reindex(sampled_ts)['max'].values     # (S,)
+    mid_s = nbbo['mid'].iloc[idx_ints].to_numpy(dtype=float)              # (S,)
+    tmin  = by_sec.reindex(sampled_ts)['min'].to_numpy(dtype=float)      # (S,)
+    tmax  = by_sec.reindex(sampled_ts)['max'].to_numpy(dtype=float)      # (S,)
 
     # Vectorised across all 100 distances simultaneously
     # bid_hit[i, j] = True iff trade_min[i] <= mid[i] - dist[j]
